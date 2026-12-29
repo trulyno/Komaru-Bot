@@ -946,11 +946,13 @@ you say "Default category"
         assert.strictEqual(gammaCmd.metadata.author, '3333333333333333');
         assert.strictEqual(gammaCmd.trigger.value, 'gamma');
         assert.deepStrictEqual(gammaCmd.aliases, ['g_alias', 'top_g']);
-        assert.strictEqual(gammaCmd.actions.length, 2);
-        assert.strictEqual(gammaCmd.actions[0].type, 'reply');
-        assert.strictEqual(gammaCmd.actions[0].value, 'Gamma multiline\nresponse content');
-        assert.strictEqual(gammaCmd.actions[1].type, 'send');
-        assert.strictEqual(gammaCmd.actions[1].value, '&1');
+        assert.strictEqual(gammaCmd.syntax, 2);
+        assert.strictEqual(gammaCmd.program?.length, 2);
+        assert.ok(
+            customStorage
+                .getRawCommand('gamma')
+                ?.endsWith('reply(`Gamma multiline\nresponse content`);\nsay(file(1));'),
+        );
         assert.ok(gammaCmd.media['&1']);
         assert.strictEqual(gammaCmd.media['&1'].filename, 'sample.png');
         assert.ok(fs.existsSync(gammaCmd.media['&1'].path));
@@ -1012,23 +1014,22 @@ you say "Default category"
         // Verify delta (logic tag)
         const deltaCmd = customStorage.getCommand('delta');
         assert.ok(deltaCmd);
-        assert.strictEqual(deltaCmd.actions.length, 1);
-        assert.strictEqual(deltaCmd.actions[0].type, 'reply');
-        assert.ok(deltaCmd.actions[0].value.toString().includes('Logic tags are not supported'));
+        assert.strictEqual(deltaCmd.program?.length, 1);
+        assert.ok(
+            customStorage.getRawCommand('delta')?.includes('reply(`Logic tags are not supported'),
+        );
 
         // Verify empty tag
         const emptyCmd = customStorage.getCommand('empty');
         assert.ok(emptyCmd);
-        assert.strictEqual(emptyCmd.actions.length, 1);
-        assert.strictEqual(emptyCmd.actions[0].type, 'reply');
-        assert.ok(emptyCmd.actions[0].value.toString().includes('no content or media'));
+        assert.strictEqual(emptyCmd.program?.length, 1);
+        assert.ok(customStorage.getRawCommand('empty')?.includes('no content or media'));
 
         // Verify beta (media only)
         const betaCmd = customStorage.getCommand('beta');
         assert.ok(betaCmd);
-        assert.strictEqual(betaCmd.actions.length, 1);
-        assert.strictEqual(betaCmd.actions[0].type, 'send');
-        assert.strictEqual(betaCmd.actions[0].value, '&1');
+        assert.strictEqual(betaCmd.program?.length, 1);
+        assert.ok(customStorage.getRawCommand('beta')?.endsWith('say(file(1));'));
 
         fs.rmSync(tempBase, { recursive: true, force: true });
     });

@@ -26,12 +26,9 @@ export class QuotaManager {
         if (member && member.roles && member.roles.cache) {
             const roleQuotas = quotas;
             member.roles.cache.forEach((role: any) => {
-                const roleName = role.name?.toLowerCase();
-                const roleId = role.id;
-                if (roleName && roleQuotas[roleName] && roleName !== 'default') {
-                    totalMb += roleQuotas[roleName];
-                } else if (roleId && roleQuotas[roleId]) {
-                    totalMb += roleQuotas[roleId];
+                // Never by name: anyone can create a role with the same name in a server of their own
+                if (/^\d+$/.test(role.id) && Object.hasOwn(roleQuotas, role.id)) {
+                    totalMb += roleQuotas[role.id];
                 }
             });
         }

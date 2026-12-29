@@ -60,6 +60,10 @@ export class ConfigStore {
         this.loadAll();
     }
 
+    public getBaseDir(): string {
+        return this.baseDir;
+    }
+
     private ensureDirectory(): void {
         if (!fs.existsSync(this.baseDir)) {
             fs.mkdirSync(this.baseDir, { recursive: true });

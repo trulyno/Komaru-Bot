@@ -1,5 +1,95 @@
 # User Command Examples
 
+New commands should use the typed syntax. The full description is in
+[user_command_typed_syntax-spec.md](user_command_typed_syntax-spec.md). The [old syntax](#old-syntax) keeps
+working.
+
+## Typed syntax
+
+<!-- prettier-ignore-start -->
+
+Quick command, without a mention or code block:
+
+```text
+!qt ping
+Pong! Here is a quick reply, ${user}.
+```
+
+Full command. The code block is required:
+
+````md
+@Komaru
+```ts
+command({ name: "DiceRoll", trigger: "!roll", cooldown: 5 });
+
+const roll = random(1, 6);
+reply(`🎲 You rolled a **${roll}**! Double is **${roll * 2}**!`);
+```
+````
+
+Regex trigger with conditions:
+
+```ts
+command({ name: "RPS", trigger: /^!rps (rock|paper|scissors)$/ });
+
+type Move = "rock" | "paper" | "scissors";
+const beats: Record<Move, Move> = { rock: "scissors", paper: "rock", scissors: "paper" };
+
+const you = match[1].toLowerCase() as Move;
+const bot: Move = choice(["rock", "paper", "scissors"]);
+
+if (you === bot) {
+    reply(`We both picked **${bot}**. Draw!`);
+} else if (beats[you] === bot) {
+    reply(`I picked **${bot}**. You win!`);
+} else {
+    reply(`I picked **${bot}**. I win!`);
+}
+```
+
+Question and saved data:
+
+```ts
+command({ name: "Guess", trigger: "!guess" });
+
+const secret = random(1, 3);
+const guess = Number(ask("Pick 1, 2 or 3", { match: /^[123]$/, retry: "Only 1, 2 or 3" }));
+
+myStore.wins ??= 0;
+if (guess === secret) myStore.wins += 1;
+reply(`It was ${secret}. You have won ${myStore.wins} times.`);
+```
+
+Question with reactions, and the caller's picture:
+
+```ts
+command({ name: "Profile", trigger: "!profile" });
+
+const answer = askReaction("Show your profile here?", ["✅", "❌"]);
+if (answer === "✅") {
+    say(embed({ title: caller.displayName, description: `Joined: ${caller.joinedAt ?? "?"}`, thumbnail: caller.avatar }));
+}
+```
+
+Standard library:
+
+```ts
+import { sum } from "std/lists";
+import { dice } from "std/random";
+
+command({ name: "Dice", trigger: "!dice" });
+
+const rolls = dice(3, 6);
+reply(`${rolls.join(" + ")} = ${sum(rolls)}`);
+```
+
+Modules, endpoints and databases are described with examples in
+[user_command_extensions-spec.md](user_command_extensions-spec.md).
+
+<!-- prettier-ignore-end -->
+
+## Old syntax
+
 ### 1. Quick Command Creation (`qt`)
 
 Simply mention `@Komaru` and send `qt "trigger"` followed by response text (and optional attached media):
@@ -193,6 +283,16 @@ you reply "Done!"
     - Slash command: `/storage_info`
     - Text command: `!storage_info`
 
+- **Use the Newest Modules in a Command:**
+    - Text command: `!cmd_update_imports 8Ball`
+
+- **View Your Daily Budgets:**
+    - Text command: `!budget`
+
+- **Databases (list, request, members, tables):**
+    - Slash command: `/userdb action:request name: games reason: Scores for my game`
+    - Slash command: `/userdb action:add_member name: games user: @User`
+
 - **Report Rule-Breaking Command:**
     - Slash command: `/report_command name: 8Ball reason: Spam`
     - Text command: `!report_command 8Ball Inappropriate content`
@@ -231,6 +331,9 @@ you reply "Done!"
     - Slash command: `/view_storage_config`
     - Text command: `!view_storage_config`
 
+- **View Budgets and Usage:**
+    - Slash command: `/usercmd_budget action:view [user: @User]`
+
 - **Convert Legacy Tags to User Commands:**
     - Slash command: `/convert_legacy_tags [tag: <name>] [overwrite: true/false] [category: <cat>]`
     - Text command: `!convert_legacy_tags [tag] [--overwrite] [--category <cat>]`
@@ -240,3 +343,11 @@ you reply "Done!"
 - **Set Role Storage Quota (Bot Owner Only):**
     - Slash command: `/set_role_storage role: vip limit_mb: 10`
     - Text command: `!set_role_storage vip 10`
+
+- **Set Daily Budgets:**
+    - Slash command: `/usercmd_budget action:set budget:external amount:50 [role: @Role]`
+    - Slash command: `/usercmd_budget action:external name:ext/chess-stats enabled:False`
+
+- **Hand Out Databases:**
+    - Slash command: `/userdb action:accept name:games [size_mb: 20] [tables: 3] [rows: 50000]`
+    - Slash command: `/userdb action:forget_user user: @User confirm:True`

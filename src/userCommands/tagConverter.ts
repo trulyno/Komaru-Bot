@@ -11,7 +11,9 @@ import {
 } from '../services/legacyTagService';
 import { UserCommandStorage } from './storage';
 import { TriggerPool } from './triggerPool';
-import { UserCommandAction, UserCommandJson, UserCommandTrigger } from './types';
+import { buildTypedCommand } from './typed/commandFile';
+import { compilerClient } from './typed/compilerClient';
+import { UserCommandJson, UserCommandTrigger } from './types';
 
 export interface TagConversionOptions {
     tag?: string;
@@ -66,37 +68,67 @@ export function collectTagAliases(
     return Array.from(aliasSet).sort((a, b) => a.localeCompare(b));
 }
 
-export function buildCommandRawContent(
-    name: string,
-    description: string,
-    triggerValue: string,
-    aliases: string[],
-    content?: string,
-    mediaCount: number = 0,
-): string {
-    const lines: string[] = [];
-    lines.push(`name "${name}"`);
-    lines.push(`description "${description}"`);
-    if (aliases.length > 0) {
-        const aliasList = aliases.map((a) => `"${a}"`).join(', ');
-        lines.push(`alias ${aliasList}`);
-    }
-    lines.push(`when someone says "${triggerValue}"`);
+/** Text as a template string, which keeps line breaks readable. Nothing in it is evaluated. */
+function toTemplate(text: string): string {
+    return `\`${text.replace(/\\/g, '\\\\').replace(/`/g, '\\`').replace(/\$\{/g, '\\${')}\``;
+}
 
-    if (content) {
-        const safeContent = content.includes('"""') ? content.replace(/"""/g, '"\\""') : content;
-        lines.push(`you reply """${safeContent}"""`);
-    }
-
-    for (let i = 1; i <= mediaCount; i++) {
-        lines.push(`you send &${i}`);
-    }
-
-    if (!content && mediaCount === 0) {
-        lines.push(`you reply "Tag **${name}** exists but has no content or media."`);
-    }
-
+export function buildCommandSource(options: {
+    name: string;
+    description: string;
+    category: string;
+    aliases: string[];
+    content?: string;
+    mediaCount: number;
+}): string {
+    const { name, description, category, aliases, content, mediaCount } = options;
+    const lines = [
+        'command({',
+        `    name: ${JSON.stringify(name)},`,
+        `    description: ${JSON.stringify(description)},`,
+        `    category: ${JSON.stringify(category)},`,
+        `    trigger: ${JSON.stringify(name)},`,
+        ...(aliases.length > 0 ? [`    aliases: ${JSON.stringify(aliases)},`] : []),
+        '});',
+        '',
+    ];
+    if (content) lines.push(`reply(${toTemplate(content)});`);
+    for (let i = 1; i <= mediaCount; i++) lines.push(`say(file(${i}));`);
     return lines.join('\n');
+}
+
+/** Compiles and saves one tag as a user command. Throws if the tag cannot be a valid command. */
+async function saveTag(tag: {
+    storage: UserCommandStorage;
+    name: string;
+    authorId: string;
+    category: string;
+    aliases: string[];
+    content: string;
+    media: Array<{ filename: string; buffer: Buffer }>;
+    createdAt?: string;
+    beforeSave: () => void;
+}): Promise<UserCommandJson> {
+    const { storage, name, category, aliases, content, media } = tag;
+    const description = `Legacy tag: ${name}`;
+    const mediaCount = media.length;
+    const source = buildCommandSource({
+        name,
+        description,
+        category,
+        aliases,
+        content,
+        mediaCount,
+    });
+    const files = media.map((m) => m.filename);
+    const compiled = await compilerClient.compile({ kind: 'command', source, files });
+    if (!compiled.ok) throw new Error(compiled.errors[0].message);
+
+    const cmd = buildTypedCommand(compiled, source, { author: tag.authorId, name, description });
+    if (tag.createdAt) cmd.metadata.creation_date = tag.createdAt;
+    tag.beforeSave();
+    storage.saveCommand(cmd, source, media);
+    return cmd;
 }
 
 export async function convertLegacyTags(
@@ -192,6 +224,7 @@ export async function convertLegacyTags(
                 scope: 'everyone',
             };
 
+            let replaced: string | undefined;
             if (triggerPool) {
                 const conflict = triggerPool.findConflictingCommand(dummyTrigger, aliases, tagName);
                 if (conflict && conflict.metadata.name.toLowerCase() !== tagName.toLowerCase()) {
@@ -204,11 +237,17 @@ export async function convertLegacyTags(
                         });
                         continue;
                     } else {
-                        storage.deleteCommand(conflict.metadata.name);
-                        triggerPool.unregisterCommand(conflict.metadata.name);
+                        // Only once the new command is known to be valid
+                        replaced = conflict.metadata.name;
                     }
                 }
             }
+
+            const beforeSave = () => {
+                if (!replaced) return;
+                storage.deleteCommand(replaced);
+                triggerPool?.unregisterCommand(replaced);
+            };
 
             let authorId = '0';
             if (entry.file) {
@@ -223,38 +262,16 @@ export async function convertLegacyTags(
 
             if (entry.type?.toLowerCase() === 'logic') {
                 const content = 'Logic tags are not supported in this read-only legacy tag system.';
-                const rawContent = buildCommandRawContent(
-                    tagName,
-                    `Legacy tag: ${tagName}`,
-                    tagName,
+                const cmdJson = await saveTag({
+                    storage,
+                    name: tagName,
+                    authorId,
+                    category,
                     aliases,
                     content,
-                    0,
-                );
-                const storageUsed = Buffer.byteLength(rawContent, 'utf-8');
-                const cmdJson: UserCommandJson = {
-                    metadata: {
-                        author: authorId,
-                        storage_used: storageUsed,
-                        creation_date: new Date().toISOString(),
-                        name: tagName,
-                        description: `Legacy tag: ${tagName}`,
-                        category,
-                        raw: `${tagName}.md`,
-                        cooldown: 5,
-                        enabled: true,
-                    },
-                    media: {},
-                    trigger: {
-                        type: 'string',
-                        value: tagName,
-                        scope: 'everyone',
-                    },
-                    actions: [{ type: 'reply', value: content }],
-                    aliases: aliases.length > 0 ? aliases : undefined,
-                };
-
-                storage.saveCommand(cmdJson, rawContent);
+                    media: [],
+                    beforeSave,
+                });
                 if (triggerPool) {
                     triggerPool.registerCommand(cmdJson);
                 }
@@ -341,63 +358,20 @@ export async function convertLegacyTags(
                 }
             }
 
-            const actions: UserCommandAction[] = [];
-            if (content) {
-                actions.push({
-                    type: 'reply',
-                    value: content,
-                });
-            }
-
-            for (let i = 1; i <= mediaBuffers.length; i++) {
-                actions.push({
-                    type: 'send',
-                    value: `&${i}`,
-                });
-            }
-
-            if (!content && mediaBuffers.length === 0) {
-                actions.push({
-                    type: 'reply',
-                    value: `Tag **${tagName}** exists but has no content or media.`,
-                });
-            }
-
-            const rawContent = buildCommandRawContent(
-                tagName,
-                `Legacy tag: ${tagName}`,
-                tagName,
+            const cmdJson = await saveTag({
+                storage,
+                name: tagName,
+                authorId,
+                category,
                 aliases,
-                content,
-                mediaBuffers.length,
-            );
-
-            const storageUsed = Buffer.byteLength(rawContent, 'utf-8');
-            const creationDate = storedTag.created_at || new Date().toISOString();
-
-            const cmdJson: UserCommandJson = {
-                metadata: {
-                    author: authorId,
-                    storage_used: storageUsed,
-                    creation_date: creationDate,
-                    name: tagName,
-                    description: `Legacy tag: ${tagName}`,
-                    category,
-                    raw: `${tagName}.md`,
-                    cooldown: 5,
-                    enabled: true,
-                },
-                media: {},
-                trigger: {
-                    type: 'string',
-                    value: tagName,
-                    scope: 'everyone',
-                },
-                actions,
-                aliases: aliases.length > 0 ? aliases : undefined,
-            };
-
-            storage.saveCommand(cmdJson, rawContent, mediaBuffers);
+                content:
+                    content || mediaBuffers.length > 0
+                        ? content
+                        : `Tag **${tagName}** exists but has no content or media.`,
+                media: mediaBuffers,
+                createdAt: storedTag.created_at,
+                beforeSave,
+            });
 
             if (triggerPool) {
                 triggerPool.registerCommand(cmdJson);

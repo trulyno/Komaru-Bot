@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { logger } from '../logger';
 import {
     evaluateBooleanExpr,
@@ -11,6 +12,13 @@ import {
 } from './evaluator';
 import { UserCommandStorage } from './storage';
 import { ConfigStore } from './configStore';
+import { BudgetError } from './typed/budgets';
+import { customEmojiId, emojiKey, toReaction } from './typed/emoji';
+import { checkMessageLength, OutgoingMessage, runProgram } from './typed/interpreter';
+import { SendKind } from './typed/program';
+import { RegexTimeoutError, safeExec, safeExecFirst } from './typed/regexGuard';
+import { TypedServices } from './typed/services';
+import { CommandRuntimeError, EmbedPayload, EmbedPicture, ObjectValue } from './typed/values';
 import {
     ActionType,
     ActionValue,
@@ -45,6 +53,25 @@ interface ExecutionState {
     ) => void;
 }
 
+/** The path of a file, or a file under another name */
+type SentFile = string | { attachment: string; name: string };
+type SentEmbed = Omit<EmbedPayload, 'image' | 'thumbnail'> & {
+    image?: { url: string };
+    thumbnail?: { url: string };
+};
+
+/** A question that waits for one user to pick a reaction */
+interface ReactionWait {
+    userId: string;
+    /** Emojis as written in the command, by their key */
+    choices: Map<string, string>;
+    done: (choice: string | null) => void;
+}
+
+const MAX_WAITS_PER_USER = 3;
+const MAX_WAITS = 200;
+const BUDGET_NOTICE_MS = 60 * 1000;
+
 export class TriggerPool {
     private commands: Map<string, UserCommandJson> = new Map();
     // Track cooldowns per user per command: commandName -> (userId -> lastTimestamp)
@@ -54,11 +81,25 @@ export class TriggerPool {
     // Track pending user input waiters: `${channelId}:${userId}` -> resolver
     private pendingInputs: Map<string, (content: string | null) => void> = new Map();
     private inputTimeoutMs: number = 60000;
+    // Compiled trigger regexes, undefined for invalid ones
+    private regexCache: Map<string, RegExp | undefined> = new Map();
+    // Questions with reactions, by message ID
+    private reactionWaits: Map<string, ReactionWait> = new Map();
+    // How many typed commands wait for each user
+    private openQuestions: Map<string, number> = new Map();
+    private lastBudgetNotice: Map<string, number> = new Map();
+    public readonly services: TypedServices;
 
     constructor(
         private storage: UserCommandStorage,
         private configStore?: ConfigStore,
-    ) {}
+        options: Partial<ConstructorParameters<typeof TypedServices>[2]> = {},
+    ) {
+        this.services = new TypedServices(storage, () => [...this.commands.values()], {
+            configDir: configStore?.getBaseDir(),
+            ...options,
+        });
+    }
 
     public setConfigStore(configStore: ConfigStore): void {
         this.configStore = configStore;
@@ -71,20 +112,25 @@ export class TriggerPool {
     public loadFromStorage(): void {
         const loaded = this.storage.loadAllCommands();
         this.commands.clear();
+        this.regexCache.clear();
         for (const cmd of loaded) {
             this.commands.set(cmd.metadata.name, cmd);
         }
+        // An unreadable folder must not look like everything was deleted
+        if (loaded.length) this.services.library.cleanUp();
         logger.info(`TriggerPool initialized with ${this.commands.size} user commands.`);
     }
 
     public registerCommand(cmd: UserCommandJson): void {
         this.commands.set(cmd.metadata.name, cmd);
+        this.services.library.cleanUp();
         logger.info(`Registered user command "${cmd.metadata.name}" in TriggerPool.`);
     }
 
     public unregisterCommand(name: string): boolean {
         const existed = this.commands.delete(name);
         if (existed) {
+            this.services.library.cleanUp();
             logger.info(`Unregistered user command "${name}" from TriggerPool.`);
         }
         return existed;
@@ -106,6 +152,7 @@ export class TriggerPool {
         const newTriggers = [trigger.value.toLowerCase(), ...aliases.map((a) => a.toLowerCase())];
 
         for (const cmd of this.commands.values()) {
+            if (cmd.kind) continue;
             if (
                 currentCommandName &&
                 cmd.metadata.name.toLowerCase() === currentCommandName.toLowerCase()
@@ -116,6 +163,7 @@ export class TriggerPool {
             const existingTriggers = [
                 cmd.trigger.value.toLowerCase(),
                 ...(cmd.aliases || []).map((a) => a.toLowerCase()),
+                ...(cmd.regexAliases || []).map((a) => a.value.toLowerCase()),
             ];
 
             for (const newT of newTriggers) {
@@ -144,190 +192,439 @@ export class TriggerPool {
             return true;
         }
 
-        for (const cmd of this.commands.values()) {
-            const matchResult = this.isTriggerMatch(cmd, content, authorId);
-            if (matchResult.matched) {
-                // Meta Enabled check
-                if (cmd.metadata.enabled === false) {
-                    return false;
-                }
+        const found = this.findMatch(content, authorId);
+        if (!found) return false;
+        const { cmd, matchGroups } = found;
 
-                // Check Channel Category Restrictions
-                if (this.configStore && message.channel?.id) {
-                    const chConfig = this.configStore.getChannelConfig(message.channel.id);
-                    if (chConfig.allowedCategories && chConfig.allowedCategories.length > 0) {
-                        const isAllAllowed = chConfig.allowedCategories.includes('*');
-                        if (!isAllAllowed) {
-                            const cmdCategory = (cmd.metadata.category || 'General').toLowerCase();
-                            const allowed = chConfig.allowedCategories.some(
-                                (c) => c.toLowerCase() === cmdCategory,
-                            );
-                            if (!allowed) {
-                                return false;
-                            }
-                        }
-                    }
-                }
+        // Meta Enabled check
+        if (cmd.metadata.enabled === false) {
+            return false;
+        }
 
-                // Check Channel-wide Execution Timeout
-                if (this.configStore && message.channel?.id) {
-                    const chConfig = this.configStore.getChannelConfig(message.channel.id);
-                    const chTimeoutSec = chConfig.timeoutSeconds ?? 0;
-                    if (chTimeoutSec > 0) {
-                        const lastChUsed = this.channelCooldowns.get(message.channel.id) || 0;
-                        const now = Date.now();
-                        if (now - lastChUsed < chTimeoutSec * 1000) {
-                            const remaining = (
-                                (chTimeoutSec * 1000 - (now - lastChUsed)) /
-                                1000
-                            ).toFixed(1);
-                            if (typeof message.reply === 'function') {
-                                await message.reply({
-                                    content: `⏳ Commands in this channel are on a channel-wide cooldown. Please wait ${remaining}s.`,
-                                    allowedMentions: { parse: [] },
-                                });
-                            }
-                            return true;
-                        }
-                        this.channelCooldowns.set(message.channel.id, now);
-                    }
-                }
-
-                // Meta Channels check
-                if (cmd.metadata.channels && cmd.metadata.channels.length > 0) {
-                    const chName = (message.channel?.name || '').toLowerCase();
-                    const chId = (message.channel?.id || '').toLowerCase();
-                    const allowed = cmd.metadata.channels.some((rawC) => {
-                        const c = rawC
-                            .replace(/^<#(\d+)>$/, '$1')
-                            .replace(/^["']|["']$/g, '')
-                            .trim()
-                            .toLowerCase();
-                        return c === chName || c === chId;
-                    });
-                    if (!allowed) return false;
-                }
-
-                // Meta Roles check
-                if (
-                    cmd.metadata.roles &&
-                    cmd.metadata.roles.length > 0 &&
-                    message.member?.roles?.cache
-                ) {
-                    const userRoleNames = message.member.roles.cache.map((r: any) =>
-                        (r.name || '').toLowerCase(),
+        // Check Channel Category Restrictions
+        if (this.configStore && message.channel?.id) {
+            const chConfig = this.configStore.getChannelConfig(message.channel.id);
+            if (chConfig.allowedCategories && chConfig.allowedCategories.length > 0) {
+                const isAllAllowed = chConfig.allowedCategories.includes('*');
+                if (!isAllAllowed) {
+                    const cmdCategory = (cmd.metadata.category || 'General').toLowerCase();
+                    const allowed = chConfig.allowedCategories.some(
+                        (c) => c.toLowerCase() === cmdCategory,
                     );
-                    const userRoleIds = message.member.roles.cache.map((r: any) =>
-                        (r.id || '').toLowerCase(),
+                    if (!allowed) {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        // Check Channel-wide Execution Timeout
+        if (this.configStore && message.channel?.id) {
+            const chConfig = this.configStore.getChannelConfig(message.channel.id);
+            const chTimeoutSec = chConfig.timeoutSeconds ?? 0;
+            if (chTimeoutSec > 0) {
+                const lastChUsed = this.channelCooldowns.get(message.channel.id) || 0;
+                const now = Date.now();
+                if (now - lastChUsed < chTimeoutSec * 1000) {
+                    const remaining = ((chTimeoutSec * 1000 - (now - lastChUsed)) / 1000).toFixed(
+                        1,
                     );
-                    const allowed = cmd.metadata.roles.some((rawR) => {
-                        const r = rawR
-                            .replace(/^<@&?(\d+)>$/, '$1')
-                            .replace(/^["']|["']$/g, '')
-                            .trim()
-                            .toLowerCase();
-                        return userRoleNames.includes(r) || userRoleIds.includes(r);
-                    });
-                    if (!allowed) return false;
-                }
-
-                // Meta Cooldown check
-                const cooldownSec = cmd.metadata.cooldown ?? 5;
-                if (cooldownSec > 0) {
-                    if (!this.cooldowns.has(cmd.metadata.name)) {
-                        this.cooldowns.set(cmd.metadata.name, new Map());
-                    }
-                    const cmdCooldowns = this.cooldowns.get(cmd.metadata.name)!;
-                    const lastUsed = cmdCooldowns.get(authorId) || 0;
-                    const now = Date.now();
-                    if (now - lastUsed < cooldownSec * 1000) {
-                        const remaining = ((cooldownSec * 1000 - (now - lastUsed)) / 1000).toFixed(
-                            1,
-                        );
-                        if (typeof message.reply === 'function') {
-                            await message.reply({
-                                content: `⏳ Command **${cmd.metadata.name}** is on cooldown. Please wait ${remaining}s.`,
-                                allowedMentions: { parse: [] },
-                            });
-                        }
-                        return true;
-                    }
-                    cmdCooldowns.set(authorId, now);
-                }
-
-                const hasAsk = this.containsAskAction(cmd.actions);
-                const EXECUTION_TIMEOUT_MS = 5000;
-                let timeoutHandle: NodeJS.Timeout | undefined;
-                const timeoutPromise = new Promise((_, reject) => {
-                    timeoutHandle = setTimeout(() => {
-                        reject(
-                            new Error(
-                                `Execution of command "${cmd.metadata.name}" timed out after ${EXECUTION_TIMEOUT_MS}ms`,
-                            ),
-                        );
-                    }, EXECUTION_TIMEOUT_MS);
-                });
-
-                try {
-                    if (hasAsk) {
-                        await this.executeCommand(cmd, message, matchResult.matchGroups);
-                    } else {
-                        await Promise.race([
-                            this.executeCommand(cmd, message, matchResult.matchGroups),
-                            timeoutPromise,
-                        ]);
+                    if (typeof message.reply === 'function') {
+                        await message.reply({
+                            content: `⏳ Commands in this channel are on a channel-wide cooldown. Please wait ${remaining}s.`,
+                            allowedMentions: { parse: [] },
+                        });
                     }
                     return true;
-                } catch (error) {
-                    logger.error(`Error executing user command "${cmd.metadata.name}": ${error}`);
-                    return false;
-                } finally {
-                    if (timeoutHandle) {
-                        clearTimeout(timeoutHandle);
-                    }
                 }
+                this.channelCooldowns.set(message.channel.id, now);
             }
         }
 
-        return false;
+        // Meta Channels check
+        if (cmd.metadata.channels && cmd.metadata.channels.length > 0) {
+            const chName = (message.channel?.name || '').toLowerCase();
+            const chId = (message.channel?.id || '').toLowerCase();
+            const allowed = cmd.metadata.channels.some((rawC) => {
+                const c = rawC
+                    .replace(/^<#(\d+)>$/, '$1')
+                    .replace(/^["']|["']$/g, '')
+                    .trim()
+                    .toLowerCase();
+                return c === chName || c === chId;
+            });
+            if (!allowed) return false;
+        }
+
+        // Meta Roles check
+        if (cmd.metadata.roles && cmd.metadata.roles.length > 0 && message.member?.roles?.cache) {
+            const userRoleNames = message.member.roles.cache.map((r: any) =>
+                (r.name || '').toLowerCase(),
+            );
+            const userRoleIds = message.member.roles.cache.map((r: any) =>
+                (r.id || '').toLowerCase(),
+            );
+            const allowed = cmd.metadata.roles.some((rawR) => {
+                const r = rawR
+                    .replace(/^<@&?(\d+)>$/, '$1')
+                    .replace(/^["']|["']$/g, '')
+                    .trim()
+                    .toLowerCase();
+                return userRoleNames.includes(r) || userRoleIds.includes(r);
+            });
+            if (!allowed) return false;
+        }
+
+        // Meta Cooldown check
+        const cooldownSec = cmd.metadata.cooldown ?? 5;
+        if (cooldownSec > 0) {
+            if (!this.cooldowns.has(cmd.metadata.name)) {
+                this.cooldowns.set(cmd.metadata.name, new Map());
+            }
+            const cmdCooldowns = this.cooldowns.get(cmd.metadata.name)!;
+            const lastUsed = cmdCooldowns.get(authorId) || 0;
+            const now = Date.now();
+            if (now - lastUsed < cooldownSec * 1000) {
+                const remaining = ((cooldownSec * 1000 - (now - lastUsed)) / 1000).toFixed(1);
+                if (typeof message.reply === 'function') {
+                    await message.reply({
+                        content: `⏳ Command **${cmd.metadata.name}** is on cooldown. Please wait ${remaining}s.`,
+                        allowedMentions: { parse: [] },
+                    });
+                }
+                return true;
+            }
+            cmdCooldowns.set(authorId, now);
+        }
+
+        if (cmd.syntax === 2) {
+            await this.executeTyped(cmd, message, matchGroups);
+            return true;
+        }
+
+        const hasAsk = this.containsAskAction(cmd.actions);
+        const EXECUTION_TIMEOUT_MS = 5000;
+        let timeoutHandle: NodeJS.Timeout | undefined;
+        const timeoutPromise = new Promise((_, reject) => {
+            timeoutHandle = setTimeout(() => {
+                reject(
+                    new Error(
+                        `Execution of command "${cmd.metadata.name}" timed out after ${EXECUTION_TIMEOUT_MS}ms`,
+                    ),
+                );
+            }, EXECUTION_TIMEOUT_MS);
+        });
+
+        try {
+            if (hasAsk) {
+                await this.executeCommand(cmd, message, matchGroups);
+            } else {
+                await Promise.race([
+                    this.executeCommand(cmd, message, matchGroups),
+                    timeoutPromise,
+                ]);
+            }
+            return true;
+        } catch (error) {
+            logger.error(`Error executing user command "${cmd.metadata.name}": ${error}`);
+            return false;
+        } finally {
+            if (timeoutHandle) {
+                clearTimeout(timeoutHandle);
+            }
+        }
     }
 
-    private isTriggerMatch(
-        cmd: UserCommandJson,
+    /**
+     * Text triggers are tried first, because every regex needs a time limit and is much slower to run.
+     */
+    private findMatch(
         content: string,
         authorId: string,
-    ): { matched: boolean; matchGroups: string[] } {
-        const { trigger, metadata } = cmd;
+    ): { cmd: UserCommandJson; matchGroups: string[] } | undefined {
+        const candidates = this.getAllCommands().filter(
+            (cmd) => !cmd.kind && this.isInScope(cmd, authorId),
+        );
+        const lowered = content.toLowerCase();
 
-        // Check scope requirement (author or coauthors)
-        if (trigger.scope === 'author') {
-            const isCoauthor = cmd.coauthors && cmd.coauthors.includes(authorId);
-            if (metadata.author !== authorId && !isCoauthor) {
-                return { matched: false, matchGroups: [] };
+        for (const cmd of candidates) {
+            const texts = cmd.trigger.type === 'string' ? [cmd.trigger.value] : [];
+            // In the old syntax, aliases have the same type as the trigger
+            if (cmd.syntax === 2 || cmd.trigger.type === 'string')
+                texts.push(...(cmd.aliases || []));
+            if (texts.some((t) => t.toLowerCase() === lowered)) {
+                return { cmd, matchGroups: [content] };
             }
         }
 
-        const triggersToCheck = [trigger.value, ...(cmd.aliases || [])];
+        const regexes: Array<{ cmd: UserCommandJson; regex: RegExp }> = [];
+        for (const cmd of candidates) {
+            const sources = [...(cmd.regexAliases || [])];
+            if (cmd.trigger.type === 'regex') {
+                sources.unshift(cmd.trigger);
+                if (cmd.syntax !== 2) {
+                    sources.push(...(cmd.aliases || []).map((value) => ({ value })));
+                }
+            }
+            for (const source of sources) {
+                const regex = this.triggerRegex(cmd.metadata.name, source);
+                if (regex) regexes.push({ cmd, regex });
+            }
+        }
+        return this.firstRegexMatch(regexes, content);
+    }
 
-        for (const trigVal of triggersToCheck) {
-            if (trigger.type === 'string') {
-                if (content.toLowerCase() === trigVal.toLowerCase()) {
-                    return { matched: true, matchGroups: [content] };
-                }
-            } else if (trigger.type === 'regex') {
-                try {
-                    const reg = new RegExp(trigVal, 'i');
-                    const match = reg.exec(content);
-                    if (match) {
-                        return { matched: true, matchGroups: Array.from(match) };
-                    }
-                } catch (err) {
-                    logger.error(`Invalid regex trigger in command "${metadata.name}": ${err}`);
-                }
+    private firstRegexMatch(
+        regexes: Array<{ cmd: UserCommandJson; regex: RegExp }>,
+        content: string,
+    ): { cmd: UserCommandJson; matchGroups: string[] } | undefined {
+        try {
+            const found = safeExecFirst(
+                regexes.map((r) => r.regex),
+                content,
+            );
+            return found && { cmd: regexes[found.index].cmd, matchGroups: [...found.match] };
+        } catch (err) {
+            if (!(err instanceof RegexTimeoutError)) throw err;
+        }
+
+        // One of them is too slow. Trying them separately skips only that one.
+        for (const { cmd, regex } of regexes) {
+            try {
+                const match = safeExec(regex, content);
+                if (match) return { cmd, matchGroups: [...match] };
+            } catch (err) {
+                if (!(err instanceof RegexTimeoutError)) throw err;
+                logger.warn(`Trigger of command "${cmd.metadata.name}" stopped: ${err.message}`);
+            }
+        }
+        return undefined;
+    }
+
+    private isInScope(cmd: UserCommandJson, authorId: string): boolean {
+        return (
+            cmd.trigger.scope !== 'author' ||
+            cmd.metadata.author === authorId ||
+            Boolean(cmd.coauthors?.includes(authorId))
+        );
+    }
+
+    private triggerRegex(
+        cmdName: string,
+        source: { value: string; flags?: string },
+    ): RegExp | undefined {
+        const flags = `i${source.flags ?? ''}`;
+        const key = `${flags}/${source.value}`;
+        if (!this.regexCache.has(key)) {
+            let compiled: RegExp | undefined;
+            try {
+                compiled = new RegExp(source.value, flags);
+            } catch (err) {
+                logger.error(`Invalid regex trigger in command "${cmdName}": ${err}`);
+            }
+            this.regexCache.set(key, compiled);
+        }
+        return this.regexCache.get(key);
+    }
+
+    /** Runs a command written in the typed syntax. Errors are logged and shown to its authors. */
+    private async executeTyped(
+        cmd: UserCommandJson,
+        message: any,
+        matchGroups: Array<string | undefined>,
+    ): Promise<void> {
+        const { name, author } = cmd.metadata;
+        const userId = message.author?.id || '';
+        const now = new Date().toISOString();
+        const channelId = message.channel?.id || 'dm';
+
+        try {
+            await runProgram(this.services.unitOf(cmd), {
+                ...this.services.hostFor({
+                    cmd,
+                    payer: { owner: author, user: userId, command: name },
+                }),
+                values: {
+                    user: resolveUserDisplayNameSync(userId, message),
+                    channel: message.channel?.name || 'chat',
+                    server: message.guild?.name || 'DM',
+                    time: now.slice(11, 19),
+                    date: now.slice(0, 10),
+                    input: message.content || '',
+                    match: [...matchGroups],
+                    caller: describeCaller(message),
+                },
+                chat: {
+                    maxInputs: cmd.metadata.maxUserInputs ?? DEFAULT_MAX_USER_INPUTS,
+                    findFile: (ref) => {
+                        const key = typeof ref === 'number' ? `&${ref}` : ref;
+                        return Object.hasOwn(cmd.media, key) ? cmd.media[key].path : undefined;
+                    },
+                    send: async (kind, outgoing) => {
+                        await this.sendTyped(kind, outgoing, message, userId);
+                    },
+                    prompt: async (text) => {
+                        const content = checkMessageLength(text);
+                        const outgoing = { content, files: [], embeds: [] };
+                        await this.sendTyped('say', outgoing, message, userId);
+                    },
+                    waitForInput: () =>
+                        this.waiting(userId, () => this.waitForUserInput(channelId, userId)),
+                    waitForReaction: (outgoing, emojis) =>
+                        this.waiting(userId, () =>
+                            this.waitForReaction(outgoing, emojis, message, userId),
+                        ),
+                },
+            });
+        } catch (err: any) {
+            const line = err instanceof CommandRuntimeError ? ` at line ${err.line}` : '';
+            logger.warn(`User command "${name}" stopped${line}: ${err?.message ?? err}`);
+            if (typeof message.reply !== 'function') return;
+
+            const mayEdit = author === userId || cmd.coauthors?.includes(userId);
+            if (err instanceof BudgetError) {
+                // Everyone should know why nothing happens, but not after every message
+                const last = this.lastBudgetNotice.get(channelId) ?? 0;
+                if (Date.now() - last < BUDGET_NOTICE_MS) return;
+                this.lastBudgetNotice.set(channelId, Date.now());
+            } else if (!mayEdit) {
+                return;
+            }
+            const reason = line ? err.message : 'An unexpected error happened.';
+            await message
+                .reply({
+                    content: `⚠️ **${name}** stopped${line}: ${reason}`,
+                    allowedMentions: { parse: [] },
+                })
+                .catch((e: any) => logger.warn(`Could not report an error in "${name}": ${e}`));
+        }
+    }
+
+    /** Limits how many questions are open at the same time. */
+    private async waiting<T>(userId: string, ask: () => Promise<T>): Promise<T> {
+        const own = this.openQuestions.get(userId) ?? 0;
+        const total = [...this.openQuestions.values()].reduce((sum, n) => sum + n, 0);
+        if (own >= MAX_WAITS_PER_USER || total >= MAX_WAITS) {
+            throw new CommandRuntimeError('Too many commands are waiting for an answer.');
+        }
+        this.openQuestions.set(userId, own + 1);
+        try {
+            return await ask();
+        } finally {
+            const left = this.openQuestions.get(userId)! - 1;
+            if (left > 0) this.openQuestions.set(userId, left);
+            else this.openQuestions.delete(userId);
+        }
+    }
+
+    private async waitForReaction(
+        outgoing: OutgoingMessage,
+        emojis: string[],
+        message: any,
+        userId: string,
+    ): Promise<string | null> {
+        const { guild } = message;
+        // The bot does not receive reactions in direct messages
+        if (!guild) throw new CommandRuntimeError('askReaction() only works in servers.');
+        for (const emoji of emojis) {
+            const id = customEmojiId(emoji);
+            if (id && !guild.emojis?.cache?.has(id)) {
+                throw new CommandRuntimeError(`The emoji ${emoji} is not from this server.`);
             }
         }
 
-        return { matched: false, matchGroups: [] };
+        const sent = await this.sendTyped('say', outgoing, message, userId);
+        const messageId: string = sent.id;
+        return new Promise((resolve, reject) => {
+            const finish = (settle: () => void) => {
+                clearTimeout(timer);
+                this.reactionWaits.delete(messageId);
+                settle();
+            };
+            const timer = setTimeout(() => finish(() => resolve(null)), this.inputTimeoutMs);
+            // Starts to listen before the reactions are added, so that a quick click is not missed
+            this.reactionWaits.set(messageId, {
+                userId,
+                choices: new Map(emojis.map((e) => [emojiKey(e), e])),
+                done: (choice) =>
+                    finish(() =>
+                        choice === null
+                            ? reject(new CommandRuntimeError('The question was deleted.'))
+                            : resolve(choice),
+                    ),
+            });
+            const addReactions = async () => {
+                for (const emoji of emojis) {
+                    if (!this.reactionWaits.has(messageId)) return;
+                    await sent.react(toReaction(emoji));
+                }
+            };
+            addReactions().catch((err) => {
+                // Does nothing if the user has answered already
+                const reason = `The reactions could not be added (${err?.message ?? err})`;
+                finish(() => reject(new CommandRuntimeError(reason)));
+            });
+        });
+    }
+
+    /** Returns whether the reaction was the answer to a question. */
+    public handleReaction(reaction: any, user: any): boolean {
+        const wait = this.reactionWaits.get(reaction?.message?.id);
+        if (!wait || wait.userId !== user?.id) return false;
+        const choice = wait.choices.get(reaction.emoji.id ?? emojiKey(reaction.emoji.name ?? ''));
+        if (choice === undefined) return false;
+        wait.done(choice);
+        return true;
+    }
+
+    public handleMessageDelete(messageId: string): void {
+        this.reactionWaits.get(messageId)?.done(null);
+    }
+
+    private async sendTyped(
+        kind: SendKind,
+        outgoing: OutgoingMessage,
+        message: any,
+        userId: string,
+    ): Promise<any> {
+        const clean = (text: string) => sanitizeMentions(text, message);
+        const content = checkMessageLength(await clean(outgoing.content));
+        const embeds: SentEmbed[] = [];
+        const files: SentFile[] = [...outgoing.files];
+        // Files in embeds are attached under a simple name, because Discord changes unusual ones
+        const pictures = new Map<string, string>();
+        const picture = (source?: EmbedPicture) => {
+            if (!source?.path) return source?.url ? { url: source.url } : undefined;
+            let name = pictures.get(source.path);
+            if (!name) {
+                name = `picture-${pictures.size + 1}${path.extname(source.path).toLowerCase()}`;
+                pictures.set(source.path, name);
+                files.push({ attachment: source.path, name });
+            }
+            return { url: `attachment://${name}` };
+        };
+        for (const embed of outgoing.embeds) {
+            const { image, thumbnail, ...rest } = embed;
+            const fields: SentEmbed['fields'] = [];
+            for (const f of embed.fields) {
+                fields.push({ ...f, name: await clean(f.name), value: await clean(f.value) });
+            }
+            embeds.push({
+                ...rest,
+                title: embed.title && (await clean(embed.title)),
+                description: embed.description && (await clean(embed.description)),
+                fields,
+                ...(image && { image: picture(image) }),
+                ...(thumbnail && { thumbnail: picture(thumbnail) }),
+            });
+        }
+
+        const ctx = { userMention: resolveUserDisplayNameSync(userId, message) };
+        try {
+            return await this.dispatchOutput(kind, content, files, message, ctx, embeds);
+        } catch (err: any) {
+            throw new CommandRuntimeError(`The message could not be sent (${err?.message ?? err})`);
+        }
     }
 
     private async executeCommand(
@@ -792,26 +1089,26 @@ export class TriggerPool {
     private async dispatchOutput(
         actionType: ActionType,
         content: string,
-        files: string[],
+        files: SentFile[],
         message: any,
-        ctx: EvaluationContext,
-    ): Promise<void> {
-        if (!content && files.length === 0) {
-            return;
+        ctx: Pick<EvaluationContext, 'userMention'>,
+        embeds: SentEmbed[] = [],
+    ): Promise<any> {
+        if (!content && files.length === 0 && embeds.length === 0) {
+            return undefined;
         }
 
         const payload: any = { allowedMentions: { parse: [] } };
         if (content) payload.content = content;
         if (files.length > 0) payload.files = files;
+        if (embeds.length > 0) payload.embeds = embeds;
 
         if (actionType === 'say' || actionType === 'send') {
-            await message.channel.send(payload);
-            return;
+            return message.channel.send(payload);
         }
 
         if (actionType === 'reply') {
-            await message.reply(payload);
-            return;
+            return message.reply(payload);
         }
 
         if (actionType === 'whisper') {
@@ -879,6 +1176,26 @@ export class TriggerPool {
                 return '';
         }
     }
+}
+
+/** What a command can know about the person who uses it. Only what every member can see in Discord. */
+function describeCaller(message: any): ObjectValue {
+    const { author, member } = message;
+    const day = (date?: Date | null) => date?.toISOString().slice(0, 10);
+    const avatar = member?.displayAvatarURL ?? author?.displayAvatarURL;
+    return new ObjectValue(
+        new Map([
+            ['id', author?.id ?? ''],
+            ['name', author?.username ?? 'User'],
+            ['displayName', resolveUserDisplayNameSync(author?.id, message)],
+            [
+                'avatar',
+                avatar?.call(member?.displayAvatarURL ? member : author, { size: 256 }) ?? '',
+            ],
+            ['createdAt', day(author?.createdAt) ?? ''],
+            ['joinedAt', day(member?.joinedAt)],
+        ]),
+    );
 }
 
 export function resolveUserDisplayNameSync(userId: string, message?: any): string {

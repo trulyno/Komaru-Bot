@@ -3,6 +3,7 @@ import { commandRegistry } from '../commandRegistry';
 import { ConfigStore } from '../userCommands/configStore';
 import { QuotaManager } from '../userCommands/quotaManager';
 import { SessionManager } from '../userCommands/sessionManager';
+import { describeBudget, registerExtensionCommands } from '../userCommands/extensionCommands';
 import { UserCommandStorage } from '../userCommands/storage';
 import { TriggerPool } from '../userCommands/triggerPool';
 import { getHelpTopicEmbed } from '../userCommands/helpProvider';
@@ -10,17 +11,21 @@ import {
     DEFAULT_GLOBAL_PERSISTENCE_LIMIT,
     DEFAULT_MAX_USER_INPUTS,
     DEFAULT_PER_USER_PERSISTENCE_LIMIT,
+    UserCommandJson,
     UserCommandTrigger,
 } from '../userCommands/types';
 import { config } from '../config';
 import { canModerate, sendAuditLog } from '../services/auditLogService';
 import { convertLegacyTags } from '../userCommands/tagConverter';
+import { editTypedCommand } from '../userCommands/typed/commandFile';
+import { isQuickCommand, parseTriggerInput } from '../userCommands/typed/source';
 
 const storage = new UserCommandStorage();
 const configStore = new ConfigStore();
 const quotaManager = new QuotaManager(configStore, storage);
 const triggerPool = new TriggerPool(storage, configStore);
 const sessionManager = new SessionManager(storage, triggerPool, quotaManager);
+const { services } = triggerPool;
 
 // Initialize trigger pool from storage
 triggerPool.loadFromStorage();
@@ -109,7 +114,7 @@ const moduleDefinition: BotModule = {
             '/cmd_create',
             '/cmd_info name:hug',
             '/cmd_test script:Hello $user{name}! Choice: choice(cat, dog, bird)',
-            '!qt flip -> Tails/Heads',
+            '!qt <trigger>, with the reply on the next lines',
         ],
     },
     register: async (client: any) => {
@@ -142,6 +147,35 @@ const moduleDefinition: BotModule = {
             }
         });
 
+        client.on('messageReactionAdd', (reaction: any, user: any) => {
+            if (!user?.bot) triggerPool.handleReaction(reaction, user);
+        });
+        client.on('messageDelete', (message: any) => {
+            triggerPool.handleMessageDelete(message?.id);
+        });
+
+        services.budgets.findRoles = async (guildId, userId) => {
+            const member = await client.guilds.cache.get(guildId)?.members.fetch(userId);
+            return member ? [...member.roles.cache.keys()] : [];
+        };
+        services.databases.startBackups();
+        process.once('exit', () => services.close());
+        registerExtensionCommands({
+            services,
+            storage,
+            isBotOwner: (userId) => isBotOwner(userId, client),
+            isRestricted: (userId) => quotaManager.isUserRestricted(userId),
+            botOwnerId: () => config.env.botOwnerId ?? client.application?.owner?.id,
+            notify: async (userId, content) => {
+                try {
+                    const user = await client.users.fetch(userId);
+                    await user.send({ content, allowedMentions: { parse: [] } });
+                } catch (error) {
+                    logger.warn(`Could not send a direct message to ${userId}: ${error}`);
+                }
+            },
+        });
+
         // -------------------------------------------------------------
         // Core Slash Commands: raw, edit_trigger, delete
         // -------------------------------------------------------------
@@ -154,7 +188,7 @@ const moduleDefinition: BotModule = {
                 const raw = storage.getRawCommand(name);
                 if (raw) {
                     await interaction.reply({
-                        content: `**Raw definition for ${name}:**\n\`\`\`markdown\n${raw}\n\`\`\``,
+                        content: formatRawDefinition(name, raw),
                         ephemeral: true,
                     });
                 } else {
@@ -213,15 +247,15 @@ const moduleDefinition: BotModule = {
                     return;
                 }
 
-                const success = editCommandTrigger(name, newTriggerStr);
-                if (success) {
+                const problem = await editCommandTrigger(name, newTriggerStr);
+                if (problem === undefined) {
                     await interaction.reply({
                         content: `Trigger for **${name}** updated to: \`${newTriggerStr}\``,
                         ephemeral: true,
                     });
                 } else {
                     await interaction.reply({
-                        content: `Failed to update trigger for command **${name}**.`,
+                        content: `Failed to update trigger for command **${name}**.${problem}`,
                         ephemeral: true,
                     });
                 }
@@ -296,10 +330,7 @@ const moduleDefinition: BotModule = {
                 }
 
                 const listStr = cmds
-                    .map(
-                        (c) =>
-                            `- **${c.metadata.name}** (\`${c.trigger.type}\`: \`${c.trigger.value}\`)`,
-                    )
+                    .map((c) => `- **${c.metadata.name}** (${describeTrigger(c)})`)
                     .join('\n');
                 await interaction.reply({
                     content: `**Your User Commands (${cmds.length} total, ${mb} MB used):**\n${listStr}`,
@@ -332,10 +363,7 @@ const moduleDefinition: BotModule = {
                 }
 
                 const listStr = cmds
-                    .map(
-                        (c) =>
-                            `- **${c.metadata.name}** (\`${c.trigger.type}\`: \`${c.trigger.value}\`)`,
-                    )
+                    .map((c) => `- **${c.metadata.name}** (${describeTrigger(c)})`)
                     .join('\n');
                 await interaction.reply({
                     content: `**User Commands created by ${targetName} (${cmds.length} total, ${mb} MB used):**\n${listStr}`,
@@ -546,11 +574,11 @@ const moduleDefinition: BotModule = {
                     targetUser.globalName ||
                     targetUser.username ||
                     'User';
-                const count = storage.wipeUserCommands(targetUser.id);
-                triggerPool.loadFromStorage();
+                const count = wipeUserCommands(targetUser.id);
+                const note = await describeTablesLeft(targetUser.id);
 
                 await interaction.reply({
-                    content: `Wiped **${count}** commands created by **${targetName}**.`,
+                    content: `Wiped **${count}** commands created by **${targetName}**.${note}`,
                     ephemeral: true,
                 });
             },
@@ -672,7 +700,15 @@ const moduleDefinition: BotModule = {
                     return;
                 }
 
-                configStore.setRoleQuota(role, mb);
+                const roleId = findRoleId(role, interaction.guild);
+                if (!roleId) {
+                    await interaction.reply({
+                        content: `There is no role \`${role}\` in this server.`,
+                        ephemeral: true,
+                    });
+                    return;
+                }
+                configStore.setRoleQuota(roleId, mb);
                 await interaction.reply({
                     content: `Role \`${role}\` quota updated to **${mb} MB**.`,
                     ephemeral: true,
@@ -723,7 +759,7 @@ const moduleDefinition: BotModule = {
                     return;
                 }
 
-                const dummyTrigger = { type: 'string', value: aliasStr };
+                const dummyTrigger = parseTriggerInput(aliasStr);
                 const conflict = triggerPool.findConflictingCommand(dummyTrigger, [], name);
                 if (conflict) {
                     await interaction.reply({
@@ -733,16 +769,15 @@ const moduleDefinition: BotModule = {
                     return;
                 }
 
-                const success = storage.addAliasToCommand(name, aliasStr);
-                if (success) {
-                    triggerPool.loadFromStorage();
+                const problem = await addCommandAlias(name, aliasStr);
+                if (problem === undefined) {
                     await interaction.reply({
                         content: `✅ Alias \`${aliasStr}\` added to command **${cmd.metadata.name}**!`,
                         ephemeral: true,
                     });
                 } else {
                     await interaction.reply({
-                        content: `Failed to add alias to command **${name}**.`,
+                        content: `Failed to add alias to command **${name}**.${problem}`,
                         ephemeral: true,
                     });
                 }
@@ -820,7 +855,7 @@ const moduleDefinition: BotModule = {
                 {
                     name: 'topic',
                     description:
-                        'Help topic (overview, quick, triggers, embeds, ponder, pipeline, meta, utility, admin)',
+                        'Help topic (quick, triggers, values, messages, if, text, ask, types, old, utility, admin)',
                     type: 3,
                     required: false,
                 },
@@ -982,7 +1017,7 @@ const moduleDefinition: BotModule = {
                 const listStr = pending
                     .map(
                         (c) =>
-                            `- **${c.metadata.name}** [${c.metadata.category || 'General'}] by <@${c.metadata.author}> | Trigger: \`${c.trigger.value}\``,
+                            `- **${c.metadata.name}** [${c.metadata.category || 'General'}] by <@${c.metadata.author}> | ${describeForReview(c)}`,
                     )
                     .join('\n');
 
@@ -1031,10 +1066,14 @@ const moduleDefinition: BotModule = {
                     return;
                 }
 
-                cmd.metadata.enabled = true;
-                const rawDef = storage.getRawCommand(name) || '';
-                storage.saveCommand(cmd, rawDef);
-                triggerPool.registerCommand(cmd);
+                const problem = await enableUserCommand(cmd);
+                if (problem) {
+                    await interaction.reply({
+                        content: `❌ **${cmd.metadata.name}** could not be enabled: ${problem}`,
+                        ephemeral: true,
+                    });
+                    return;
+                }
 
                 await sendAuditLog(
                     interaction.guild,
@@ -1093,10 +1132,7 @@ const moduleDefinition: BotModule = {
                     return;
                 }
 
-                cmd.metadata.enabled = false;
-                const rawDef = storage.getRawCommand(name) || '';
-                storage.saveCommand(cmd, rawDef);
-                triggerPool.registerCommand(cmd);
+                disableUserCommand(cmd);
 
                 await sendAuditLog(
                     interaction.guild,
@@ -1759,9 +1795,7 @@ async function handleTextCommands(message: any, client: any): Promise<boolean> {
             if (!arg1) return false;
             const raw = storage.getRawCommand(arg1);
             if (raw) {
-                await message.reply(
-                    `**Raw definition for ${arg1}:**\n\`\`\`markdown\n${raw}\n\`\`\``,
-                );
+                await message.reply(formatRawDefinition(arg1, raw));
             } else {
                 await message.reply(`Command **${arg1}** not found.`);
             }
@@ -1778,11 +1812,11 @@ async function handleTextCommands(message: any, client: any): Promise<boolean> {
                 await message.reply('❌ You do not have permission to edit this command.');
                 return true;
             }
-            const success = editCommandTrigger(arg1, restArgs);
-            if (success) {
+            const problem = await editCommandTrigger(arg1, restArgs);
+            if (problem === undefined) {
                 await message.reply(`Trigger for **${arg1}** updated to: \`${restArgs}\``);
             } else {
-                await message.reply(`Failed to update trigger for command **${arg1}**.`);
+                await message.reply(`Failed to update trigger for command **${arg1}**.${problem}`);
             }
             return true;
         }
@@ -1813,10 +1847,7 @@ async function handleTextCommands(message: any, client: any): Promise<boolean> {
                 await message.reply('You have not created any user commands yet.');
             } else {
                 const listStr = cmds
-                    .map(
-                        (c) =>
-                            `- **${c.metadata.name}** (\`${c.trigger.type}\`: \`${c.trigger.value}\`)`,
-                    )
+                    .map((c) => `- **${c.metadata.name}** (${describeTrigger(c)})`)
                     .join('\n');
                 await message.reply(
                     `**Your User Commands (${cmds.length} total, ${mb} MB used):**\n${listStr}`,
@@ -1847,10 +1878,7 @@ async function handleTextCommands(message: any, client: any): Promise<boolean> {
                 await message.reply(`User **${targetName}** has not created any commands.`);
             } else {
                 const listStr = cmds
-                    .map(
-                        (c) =>
-                            `- **${c.metadata.name}** (\`${c.trigger.type}\`: \`${c.trigger.value}\`)`,
-                    )
+                    .map((c) => `- **${c.metadata.name}** (${describeTrigger(c)})`)
                     .join('\n');
                 await message.reply(
                     `**User Commands created by ${targetName} (${cmds.length} total, ${mb} MB used):**\n${listStr}`,
@@ -1958,9 +1986,9 @@ async function handleTextCommands(message: any, client: any): Promise<boolean> {
                 targetUserObj?.globalName ||
                 targetUserObj?.username ||
                 `User_${targetId}`;
-            const count = storage.wipeUserCommands(targetId);
-            triggerPool.loadFromStorage();
-            await message.reply(`Wiped **${count}** commands created by **${targetName}**.`);
+            const count = wipeUserCommands(targetId);
+            const note = await describeTablesLeft(targetId);
+            await message.reply(`Wiped **${count}** commands created by **${targetName}**.${note}`);
             return true;
         }
         case 'restrict_user': {
@@ -2027,7 +2055,7 @@ async function handleTextCommands(message: any, client: any): Promise<boolean> {
                 await message.reply('❌ Public alias addition is currently disabled by admins.');
                 return true;
             }
-            const dummyTrigger = { type: 'string', value: restArgs };
+            const dummyTrigger = parseTriggerInput(restArgs);
             const conflict = triggerPool.findConflictingCommand(dummyTrigger, [], arg1);
             if (conflict) {
                 await message.reply(
@@ -2035,14 +2063,13 @@ async function handleTextCommands(message: any, client: any): Promise<boolean> {
                 );
                 return true;
             }
-            const success = storage.addAliasToCommand(arg1, restArgs);
-            if (success) {
-                triggerPool.loadFromStorage();
+            const problem = await addCommandAlias(arg1, restArgs);
+            if (problem === undefined) {
                 await message.reply(
                     `✅ Alias \`${restArgs}\` added to command **${cmd.metadata.name}**!`,
                 );
             } else {
-                await message.reply(`Failed to add alias to command **${arg1}**.`);
+                await message.reply(`Failed to add alias to command **${arg1}**.${problem}`);
             }
             return true;
         }
@@ -2158,7 +2185,7 @@ async function handleTextCommands(message: any, client: any): Promise<boolean> {
                 const listStr = pending
                     .map(
                         (c) =>
-                            `- **${c.metadata.name}** [${c.metadata.category || 'General'}] by <@${c.metadata.author}> | Trigger: \`${c.trigger.value}\``,
+                            `- **${c.metadata.name}** [${c.metadata.category || 'General'}] by <@${c.metadata.author}> | ${describeForReview(c)}`,
                     )
                     .join('\n');
                 await message.reply(
@@ -2181,10 +2208,11 @@ async function handleTextCommands(message: any, client: any): Promise<boolean> {
                 await message.reply(`Command **${arg1}** not found.`);
                 return true;
             }
-            cmd.metadata.enabled = true;
-            const rawDef = storage.getRawCommand(arg1) || '';
-            storage.saveCommand(cmd, rawDef);
-            triggerPool.registerCommand(cmd);
+            const problem = await enableUserCommand(cmd);
+            if (problem) {
+                await message.reply(`❌ **${cmd.metadata.name}** could not be enabled: ${problem}`);
+                return true;
+            }
             await sendAuditLog(
                 message.guild,
                 'User Command Approved / Enabled',
@@ -2215,10 +2243,7 @@ async function handleTextCommands(message: any, client: any): Promise<boolean> {
                 await message.reply(`Command **${arg1}** not found.`);
                 return true;
             }
-            cmd.metadata.enabled = false;
-            const rawDef = storage.getRawCommand(arg1) || '';
-            storage.saveCommand(cmd, rawDef);
-            triggerPool.registerCommand(cmd);
+            disableUserCommand(cmd);
             await sendAuditLog(
                 message.guild,
                 'User Command Disabled',
@@ -2465,6 +2490,31 @@ async function handleTextCommands(message: any, client: any): Promise<boolean> {
 
             return true;
         }
+        case 'budget': {
+            const text = await describeBudget(services, userId);
+            await message.reply({
+                content: `**Your daily budgets:**\n${text}`,
+                allowedMentions: { parse: [] },
+            });
+            return true;
+        }
+        case 'cmd_update_imports': {
+            // Names can contain spaces
+            const name = cmdStr.slice(command.length).trim();
+            if (!name) return false;
+            const cmd = storage.getCommand(name);
+            if (!cmd) {
+                await message.reply('This command was not found.');
+                return true;
+            }
+            const mayEdit = cmd.metadata.author === userId || cmd.coauthors?.includes(userId);
+            if (!mayEdit && !isAdmin && !owner) {
+                await message.reply('❌ You do not have permission to edit this command.');
+                return true;
+            }
+            await sessionManager.updateImports(message, cmd.metadata.name);
+            return true;
+        }
         case 'user_command_help':
         case 'usercommands_help':
         case 'cmdhelp': {
@@ -2477,43 +2527,100 @@ async function handleTextCommands(message: any, client: any): Promise<boolean> {
     return false;
 }
 
-function editCommandTrigger(name: string, newTriggerRaw: string): boolean {
-    let trigger: UserCommandTrigger;
-    const trimmed = newTriggerRaw.trim();
+/** The definition in a code block that can be copied into a new message. */
+function formatRawDefinition(name: string, raw: string): string {
+    const isTyped = storage.getCommand(name)?.syntax === 2 && !isQuickCommand(raw);
+    return `**Raw definition for ${name}:**\n\`\`\`${isTyped ? 'ts' : 'markdown'}\n${raw}\n\`\`\``;
+}
 
-    if (trimmed.startsWith('/') && trimmed.endsWith('/') && trimmed.length > 2) {
-        trigger = {
-            type: 'regex',
-            value: trimmed.slice(1, -1),
-            scope: 'everyone',
-        };
-    } else {
-        let strVal = trimmed;
-        if (strVal.startsWith('"') && strVal.endsWith('"')) {
-            strVal = strVal.slice(1, -1);
-        }
-        trigger = {
-            type: 'string',
-            value: strVal,
-            scope: 'everyone',
-        };
-    }
+/** Returns undefined on success, or the text to add to the error message. */
+async function editCommandTrigger(
+    name: string,
+    newTriggerRaw: string,
+): Promise<string | undefined> {
+    const existing = storage.getCommand(name);
+    const trigger: UserCommandTrigger = { ...parseTriggerInput(newTriggerRaw), scope: 'everyone' };
+    const aliases = [
+        ...(existing?.aliases || []),
+        ...(existing?.regexAliases || []).map((a) => a.value),
+    ];
+    const conflict = triggerPool.findConflictingCommand(trigger, aliases, name);
+    if (conflict) return ` It is already used by **${conflict.metadata.name}**.`;
 
-    const existingCmd = storage.getCommand(name);
-    const conflictingCmd = triggerPool.findConflictingCommand(
-        trigger,
-        existingCmd?.aliases || [],
-        name,
-    );
-    if (conflictingCmd) {
-        return false;
+    if (existing?.syntax === 2) {
+        const setTrigger = { type: trigger.type, value: trigger.value };
+        const result = await editTypedCommand(storage, name, { setTrigger }, libraryFor);
+        if (!result.ok) return ` ${result.error}`;
+    } else if (!storage.updateTrigger(name, trigger)) {
+        return '';
     }
+    triggerPool.loadFromStorage();
+    return undefined;
+}
 
-    const success = storage.updateTrigger(name, trigger);
-    if (success) {
-        triggerPool.loadFromStorage();
+/** Returns undefined on success, or the text to add to the error message. */
+async function addCommandAlias(name: string, alias: string): Promise<string | undefined> {
+    if (storage.getCommand(name)?.syntax === 2) {
+        const change = { addAlias: parseTriggerInput(alias) };
+        const result = await editTypedCommand(storage, name, change, libraryFor);
+        if (!result.ok) return ` ${result.error}`;
+    } else if (!storage.addAliasToCommand(name, alias)) {
+        return '';
     }
-    return success;
+    triggerPool.loadFromStorage();
+    return undefined;
+}
+
+// Editing a trigger must not change which code runs, so the command keeps its module versions
+const libraryFor = (source: string, cmd: UserCommandJson) => services.libraryFor(source, cmd);
+
+function describeTrigger(cmd: UserCommandJson): string {
+    return cmd.kind ?? `\`${cmd.trigger.type}\`: \`${cmd.trigger.value}\``;
+}
+
+function describeForReview(cmd: UserCommandJson): string {
+    const uses = services.describeNeeds(cmd).replace(/\n/g, '; ');
+    const trigger = cmd.kind ? `New or changed ${cmd.kind}` : `Trigger: \`${cmd.trigger.value}\``;
+    return uses ? `${trigger} | ${uses}` : trigger;
+}
+
+/** Returns why the command must stay off, or undefined. */
+async function enableUserCommand(cmd: UserCommandJson): Promise<string | undefined> {
+    const problem = cmd.syntax === 2 ? await services.approve(cmd) : undefined;
+    if (problem) return problem;
+    cmd.metadata.enabled = true;
+    storage.saveCommand(cmd, storage.getRawCommand(cmd.metadata.name) || '');
+    triggerPool.registerCommand(cmd);
+    return undefined;
+}
+
+function disableUserCommand(cmd: UserCommandJson): void {
+    cmd.metadata.enabled = false;
+    storage.saveCommand(cmd, storage.getRawCommand(cmd.metadata.name) || '');
+    // Also stops every approved version, which commands of other people may use
+    if (cmd.kind) services.library.disable(cmd.metadata.name);
+    triggerPool.registerCommand(cmd);
+}
+
+function wipeUserCommands(userId: string): number {
+    const count = storage.wipeUserCommands(userId);
+    triggerPool.loadFromStorage();
+    return count;
+}
+
+async function describeTablesLeft(userId: string): Promise<string> {
+    const tables = await services.databases.tablesOf(userId);
+    if (!tables.length) return '';
+    const names = tables.map(({ db, table }) => `${db.name}/${table.name}`).join(', ');
+    return ` Their database tables still exist (${names}). The bot owner can delete them with \`/userdb action:drop_table\`.`;
+}
+
+/** Storage quotas are saved by role ID, because anyone can use the same name in another server. */
+function findRoleId(role: string, guild: any): string | undefined {
+    const wanted = role.trim().replace(/^<@&(\d+)>$/, '$1');
+    if (/^\d+$/.test(wanted) || wanted.toLowerCase() === 'default') return wanted;
+    const isWanted = (r: any) => r.name.toLowerCase() === wanted.toLowerCase();
+    return guild?.roles?.cache?.find(isWanted)?.id;
 }
 
 function deleteUserCommand(name: string): boolean {

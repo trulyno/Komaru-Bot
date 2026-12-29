@@ -4,7 +4,7 @@ Komaru the Cat is an event-driven Discord application written in TypeScript (Nod
 
 ## Setup & Development
 
-1. Copy `.env.example` to `.env`.
+1. Install Node.js 22.13 or newer, and copy `.env.example` to `.env`.
 2. Fill in your Discord bot token and optional guild ID for instant development slash command syncing.
 3. Install dependencies:
     ```bash

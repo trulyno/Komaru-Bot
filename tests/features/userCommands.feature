@@ -55,3 +55,38 @@ Feature: Dynamic User Command System and Macro DSL
     When the command is submitted
     Then it enters pending review status until approved by an administrator
     And commands restricted to specific channels cannot be executed elsewhere
+
+  Scenario: Creating a command in the typed syntax
+    Given a message that mentions the bot and has a code block starting with "command("
+    When the code passes the syntax and type checks
+    Then the command is saved and runs in the interpreter
+    And commands in the old syntax keep working
+
+  Scenario: Mistakes in a typed command are reported
+    Given a typed command that calls "rpely" on line 2
+    When the user sends it
+    Then nothing is saved
+    And the reply names line 2 and suggests "reply"
+
+  Scenario: Creating a quick command with !qt
+    Given the message "!qt ping" with "Pong!" on the next line
+    When the user sends it without mentioning the bot
+    Then a command with the trigger "ping" replies with "Pong!"
+
+  Scenario: Commands keep the version of a module
+    Given a command that imports a function from version 1 of a module
+    When the author of the module publishes version 2
+    Then the command still uses version 1
+    And "!cmd_update_imports" moves it to version 2
+
+  Scenario: The owner of a command pays for its endpoint calls
+    Given a command of Ann that calls an endpoint of Bob
+    When Dan uses the command
+    Then the daily budget of Ann goes down
+    And Dan can use at most 25% of it
+
+  Scenario: Tables are created on approval
+    Given a pending command of a database member that defines a table
+    When a moderator enables the command
+    Then the table is created
+    And commands of other users cannot read it

@@ -1,3 +1,5 @@
+import { EndpointInfo, ModuleCode, Needs, Program, RegexSource } from './typed/program';
+
 export const DEFAULT_GLOBAL_PERSISTENCE_LIMIT = 5;
 export const DEFAULT_PER_USER_PERSISTENCE_LIMIT = 25;
 export const DEFAULT_MAX_USER_INPUTS = 5;
@@ -47,6 +49,8 @@ export interface UserCommandTrigger {
     type: TriggerType;
     value: string;
     scope: TriggerScope;
+    /** Extra regex flags. Case is always ignored. */
+    flags?: string;
 }
 
 export type ActionType =
@@ -157,6 +161,16 @@ export interface UserCommandJson {
     varAliases?: Record<string, number>;
     aliases?: string[];
     coauthors?: string[];
+    /** 2 for the typed syntax, which runs `program`. Missing for the old syntax, which runs `actions`. */
+    syntax?: 2;
+    program?: Program;
+    regexAliases?: RegexSource[];
+    /** Missing for commands with a trigger. The others are used by commands and never match a message. */
+    kind?: 'module' | 'endpoint';
+    /** Only in the typed syntax */
+    needs?: Needs;
+    module?: ModuleCode;
+    endpoint?: EndpointInfo;
 }
 
 export interface PendingSession {

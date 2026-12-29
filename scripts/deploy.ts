@@ -342,6 +342,7 @@ async function main(): Promise<void> {
         const excludedDirs = new Set([
             'user_commands',
             'user_commands_config',
+            'user_databases',
             'chess',
             'tickets',
             'reaction_roles',

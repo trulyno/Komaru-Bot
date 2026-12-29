@@ -1,6 +1,42 @@
 {
     "versions": [
         {
+            "version": "0.7.0",
+            "date": "2026-12-29",
+            "title": "New User Command Syntax, Modules, Endpoints & Databases",
+            "description": "User commands have a new syntax that is checked for mistakes before a command is saved. It can share code between commands, call other commands and APIs, store data in databases and react to reactions. Commands in the old syntax keep working.",
+            "sections": [
+                {
+                    "title": "Added",
+                    "items": [
+                        "A new syntax for user commands: mention the bot and put the code in a code block. Mistakes are reported with their line. See !cmdhelp.",
+                        "!qt <trigger> makes a quick text or file command without a mention or quotes. !qt --me makes one only for you.",
+                        "Modules (functions that other commands can import) with a standard library, and !cmd_update_imports <name> to use their newest versions.",
+                        "Endpoints (commands that answer other commands with data), including ext/chess-stats and ext/chess-leaderboard.",
+                        "Databases with tables for commands. Ask for one with /userdb action:request.",
+                        "Questions that are answered with a reaction, more data about the caller, and pictures in embeds.",
+                        "Daily budgets for endpoints, APIs and databases. !budget shows yours."
+                    ]
+                },
+                {
+                    "title": "Changed",
+                    "items": [
+                        "If a message fits several user commands, a text trigger now wins over a regex trigger.",
+                        "/convert_legacy_tags writes commands in the new syntax."
+                    ]
+                },
+                {
+                    "title": "Security",
+                    "items": [
+                        "User commands can only be replaced by their author, coauthors and admins.",
+                        "User command names can no longer contain slashes.",
+                        "Slow regex triggers are stopped after 50 ms, so that they cannot freeze the bot.",
+                        "Storage quotas only count roles by their ID, not by their name."
+                    ]
+                }
+            ]
+        },
+        {
             "version": "0.6.0",
             "date": "2026-12-17",
             "title": "Chess Variants, Time Controls, Web Login & Pool Leaderboards",

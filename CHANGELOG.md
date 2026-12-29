@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Changelog tracking officially began at version 0.4.0.
 
+## [0.7.0] - 2026-12-29
+
+### Added
+
+- Typed syntax for user commands: a small, safe subset of TypeScript with optional types. Commands are written in a code block after mentioning the bot, are checked when they are created, and report mistakes with line numbers. The old syntax keeps working. See `docs/user_command_typed_syntax-spec.md`.
+- `!qt <trigger>` creates a quick text or file command without a mention, code block or quotes. `!qt --me <trigger>` makes one that only works for its author.
+- More features for commands in the typed syntax. See `docs/user_command_extensions-spec.md`.
+    - Modules: functions that other commands import, with versions, and a standard library (`std/text`, `std/lists`, `std/math`, `std/random`, `std/time`, `std/format`). `!cmd_update_imports <name>` moves a command to the newest versions.
+    - Endpoints: commands that answer other commands with data. `ext/chess-stats` and `ext/chess-leaderboard` are part of the bot.
+    - Databases: tables in SQLite databases that the bot owner hands out with `/userdb`.
+    - `askReaction(...)` asks a question that is answered with a reaction.
+    - `caller` has the name, display name, picture and dates of the user. Embeds can have an `image` and a `thumbnail`.
+- Daily budgets for endpoints, external APIs and databases, by role. `!budget` shows your own, and `/usercmd_budget` is for admins.
+- New `!cmdhelp` topics for the typed syntax, and `!cmdhelp old` for the differences from the old one.
+
+### Changed
+
+- If a message matches several user commands, text triggers now win over regex triggers.
+- `/convert_legacy_tags` writes commands in the typed syntax. Text in converted tags is always sent as written.
+- `typescript` is now a runtime dependency, because it checks user commands.
+- Node.js 22.13 or newer is required, because databases use its built-in SQLite.
+
+### Security
+
+- User commands can only be replaced by their author, coauthors and admins. Previously, anyone could replace a command by registering the same name.
+- User command names can no longer contain slashes, which allowed files to be written outside the storage folder.
+- Regex triggers are stopped after 50 ms, so that a slow one cannot freeze the bot.
+- Storage quotas are matched by role ID only. Previously, a role with the same name in another server also counted.
+
 ## [0.6.0] - 2026-12-17
 
 ### Added

@@ -20,6 +20,10 @@ export class UserCommandStorage {
         this.ensureDirectories();
     }
 
+    public getBaseDir(): string {
+        return this.baseDir;
+    }
+
     private ensureDirectories(): void {
         if (!fs.existsSync(this.baseDir)) {
             fs.mkdirSync(this.baseDir, { recursive: true });
@@ -165,7 +169,8 @@ export class UserCommandStorage {
 
     public updateTrigger(name: string, newTrigger: UserCommandTrigger): boolean {
         const cmd = this.getCommand(name);
-        if (!cmd) return false;
+        // Typed commands are changed by editTypedCommand
+        if (!cmd || cmd.syntax === 2) return false;
 
         cmd.trigger = newTrigger;
         const raw = this.getRawCommand(name) || '';
@@ -193,7 +198,7 @@ export class UserCommandStorage {
 
     public addAliasToCommand(name: string, newAlias: string): boolean {
         const cmd = this.getCommand(name);
-        if (!cmd) return false;
+        if (!cmd || cmd.syntax === 2) return false;
 
         const aliases = cmd.aliases || [];
         if (aliases.some((a) => a.toLowerCase() === newAlias.toLowerCase())) {
@@ -224,7 +229,7 @@ export class UserCommandStorage {
             return [];
         }
 
-        const all = this.loadAllCommands();
+        const all = this.loadAllCommands().filter((cmd) => !cmd.kind);
         const exactMatches = all.filter((cmd) => {
             const triggerValue = cmd.trigger.value.toLowerCase();
             return triggerValue === normalizedInput;
@@ -383,6 +388,20 @@ export class UserCommandStorage {
         this.ensureDirectories();
         const filePath = path.join(this.persistenceDir, `${cmdName}.json`);
         fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf-8');
+    }
+
+    /** Removes the values that commands have saved for a user. Returns the number of commands. */
+    public forgetUser(userId: string): number {
+        let count = 0;
+        for (const cmd of this.loadAllCommands()) {
+            const data = this.loadPersistence(cmd.metadata.name);
+            if (!Object.hasOwn(data.users, userId)) continue;
+            delete data.users[userId];
+            data.userOrder = data.userOrder.filter((id) => id !== userId);
+            this.savePersistence(cmd.metadata.name, data);
+            count++;
+        }
+        return count;
     }
 
     public updatePersistenceLimits(
