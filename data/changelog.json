@@ -1,6 +1,43 @@
 {
     "versions": [
         {
+            "version": "0.6.0",
+            "date": "2026-12-17",
+            "title": "Chess Variants, Time Controls, Web Login & Pool Leaderboards",
+            "description": "Chess challenges now support rules variants and custom clocks, players can log in to the chess web app from Discord, leaderboards and stats are shown per variant and speed rating pool, duplicate slash commands were removed to stay under Discord's command limit, and admin text commands are now restricted to administrators.",
+            "sections": [
+                {
+                    "title": "Added",
+                    "items": [
+                        "Chess variants (Standard, King of the Hill, Three-check, Atomic, Antichess, Fog of War) and time controls (M+S, minutes, or bullet/blitz/rapid/classical presets) on /challenge, shown on all match embeds with the rating pool.",
+                        "Chess web-app login via /chess action:login [match_id], a Log In & Play button on new matches, and /chess action:logout to sign out on every device.",
+                        "Per-pool chess leaderboards and stats: /chess action:leaderboard and /chess action:stats accept variant and speed, with paging, medals, win rates, interactive variant/speed menus, and an all-ratings overview."
+                    ]
+                },
+                {
+                    "title": "Changed",
+                    "items": [
+                        "Live Fog of War matches no longer reveal the position, PGN, or last move in match status.",
+                        "A failed slash command sync at startup is now logged instead of crashing the bot.",
+                        "Elo-tier chess role rewards use the player's best rating across all pools; the #1 top-player role follows the Standard Rapid leaderboard."
+                    ]
+                },
+                {
+                    "title": "Removed",
+                    "items": [
+                        "Duplicate slash commands, keeping the bot under Discord's 100 global command limit: /chess_stats and /chess_leaderboard (use /chess action:stats and action:leaderboard), /login (use /gregtower action:login or /chess action:login), /legacy_tags (use /tags).",
+                        "The /synccommands, /cleancommands, /restartbot and /stopbot slash commands; use the !synccommands, !cleancommands, !restartbot and !stopbot text commands instead."
+                    ]
+                },
+                {
+                    "title": "Security",
+                    "items": [
+                        "The !synccommands, !cleancommands, !restartbot and !stopbot text commands are now restricted to the bot owner and server Administrators."
+                    ]
+                }
+            ]
+        },
+        {
             "version": "0.5.1",
             "date": "2026-11-26",
             "title": "GregTower Integration & Extended Komaru Chatbot",

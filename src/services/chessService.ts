@@ -1,11 +1,271 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { ActionRowBuilder, ButtonBuilder, ButtonStyle, Colors, EmbedBuilder } from 'discord.js';
+import {
+    ActionRowBuilder,
+    ButtonBuilder,
+    ButtonStyle,
+    Colors,
+    EmbedBuilder,
+    StringSelectMenuBuilder,
+} from 'discord.js';
 import { config } from '../config';
 import { logger } from '../logger';
 
 export type ChessColorPreference = 'random' | 'white' | 'black';
 export type ApiMatchStatus = 'waiting' | 'active' | 'finished' | 'aborted';
+export type ChessSpeed = 'bullet' | 'blitz' | 'rapid' | 'classical';
+
+export interface ChessVariantDefinition {
+    slug: string;
+    name: string;
+    emoji: string;
+    aliases: string[];
+    summary: string;
+}
+
+/** Variants supported by the web app (API.md section 3.1b). */
+export const CHESS_VARIANTS: ChessVariantDefinition[] = [
+    {
+        slug: 'standard',
+        name: 'Standard',
+        emoji: '♟️',
+        aliases: ['chess', 'classic'],
+        summary: 'Normal chess.',
+    },
+    {
+        slug: 'kingofthehill',
+        name: 'King of the Hill',
+        emoji: '⛰️',
+        aliases: ['koth', 'kingofthehill'],
+        summary: 'A king reaching d4, e4, d5 or e5 wins at once.',
+    },
+    {
+        slug: 'threecheck',
+        name: 'Three-check',
+        emoji: '3️⃣',
+        aliases: ['3check'],
+        summary: 'Giving check a third time wins.',
+    },
+    {
+        slug: 'atomic',
+        name: 'Atomic',
+        emoji: '💥',
+        aliases: [],
+        summary: 'Captures explode, removing nearby non-pawn pieces. Kings cannot capture.',
+    },
+    {
+        slug: 'antichess',
+        name: 'Antichess',
+        emoji: '🔄',
+        aliases: ['losing', 'losingchess', 'giveaway'],
+        summary: 'Captures are forced; lose all your pieces (or get stalemated) to win.',
+    },
+    {
+        slug: 'fogofwar',
+        name: 'Fog of War',
+        emoji: '🌫️',
+        aliases: ['fog', 'fow', 'darkchess'],
+        summary: 'You only see squares your pieces can reach. Capture the king to win.',
+    },
+];
+
+export const CHESS_SPEEDS: ChessSpeed[] = ['bullet', 'blitz', 'rapid', 'classical'];
+export const DEFAULT_CHESS_VARIANT = 'standard';
+export const DEFAULT_CHESS_SPEED: ChessSpeed = 'rapid';
+export const DEFAULT_TIME_CONTROL_LABEL = '10+0';
+
+export interface ChessVariantInfo {
+    slug: string;
+    name?: string;
+    description?: string;
+}
+
+export interface TimeControlInfo {
+    initialSeconds: number;
+    incrementSeconds: number;
+    label: string;
+    category: ChessSpeed;
+}
+
+/** Normalizes a variant name/alias to its slug. Returns undefined for unknown variants. */
+export function normalizeVariant(input?: string | null): string | undefined {
+    if (input === undefined || input === null || input.trim() === '') {
+        return DEFAULT_CHESS_VARIANT;
+    }
+    const key = input.toLowerCase().replace(/[\s\-_]/g, '');
+    const found = CHESS_VARIANTS.find((v) => v.slug === key || v.aliases.includes(key));
+    return found?.slug;
+}
+
+export function normalizeSpeed(input?: string | null): ChessSpeed | undefined {
+    if (input === undefined || input === null || input.trim() === '') {
+        return DEFAULT_CHESS_SPEED;
+    }
+    const key = input.trim().toLowerCase() as ChessSpeed;
+    return CHESS_SPEEDS.includes(key) ? key : undefined;
+}
+
+export function getVariantDefinition(
+    variant?: string | ChessVariantInfo | null,
+): ChessVariantDefinition | undefined {
+    const raw = typeof variant === 'string' ? variant : variant?.slug;
+    const slug = normalizeVariant(raw);
+    return CHESS_VARIANTS.find((v) => v.slug === slug);
+}
+
+export function getVariantSlug(variant?: string | ChessVariantInfo | null): string {
+    return getVariantDefinition(variant)?.slug ?? DEFAULT_CHESS_VARIANT;
+}
+
+export function formatVariantName(variant?: string | ChessVariantInfo | null): string {
+    if (variant && typeof variant === 'object' && variant.name) {
+        return variant.name;
+    }
+    const def = getVariantDefinition(variant);
+    if (def) {
+        return def.name;
+    }
+    return typeof variant === 'string' && variant ? variant : 'Standard';
+}
+
+export function formatSpeedName(speed?: string | null): string {
+    const s = (speed || DEFAULT_CHESS_SPEED).toLowerCase();
+    return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+export function speedCategoryFor(initialSeconds: number, incrementSeconds: number): ChessSpeed {
+    const estimate = initialSeconds + 40 * incrementSeconds;
+    if (estimate < 180) return 'bullet';
+    if (estimate < 480) return 'blitz';
+    if (estimate < 1500) return 'rapid';
+    return 'classical';
+}
+
+function formatMinutes(seconds: number): string {
+    const minutes = seconds / 60;
+    return Number.isInteger(minutes) ? String(minutes) : String(Number(minutes.toFixed(2)));
+}
+
+const TIME_CONTROL_PRESETS: Record<string, [number, number]> = {
+    bullet: [60, 0],
+    blitz: [300, 0],
+    rapid: [600, 0],
+    classical: [1800, 0],
+};
+
+/**
+ * Parses a user-supplied time control (preset, "M+S", or minutes) and validates it against the
+ * server limits (initial 30 s - 180 min, increment 0 - 60 s). Untimed games are rejected.
+ */
+export function parseTimeControl(
+    input?: string | null,
+): { ok: true; value: TimeControlInfo } | { ok: false; error: string } {
+    const raw = (input ?? '').trim().toLowerCase();
+    let initialSeconds: number;
+    let incrementSeconds: number;
+
+    if (raw === '') {
+        [initialSeconds, incrementSeconds] = [600, 0];
+    } else if (TIME_CONTROL_PRESETS[raw]) {
+        [initialSeconds, incrementSeconds] = TIME_CONTROL_PRESETS[raw];
+    } else if (['untimed', 'none', 'unlimited', '0', 'false', '∞'].includes(raw)) {
+        return {
+            ok: false,
+            error: 'Untimed games are not supported. Every match needs a clock (e.g. `10+0`).',
+        };
+    } else {
+        const plus = raw.match(/^(\d+(?:\.\d+)?)\s*(?:\+|\|)\s*(\d+)$/);
+        const minutesOnly = raw.match(/^(\d+(?:\.\d+)?)\s*(?:m|min|mins|minutes)?$/);
+        if (plus) {
+            initialSeconds = Math.round(parseFloat(plus[1]) * 60);
+            incrementSeconds = parseInt(plus[2], 10);
+        } else if (minutesOnly) {
+            initialSeconds = Math.round(parseFloat(minutesOnly[1]) * 60);
+            incrementSeconds = 0;
+        } else {
+            return {
+                ok: false,
+                error: `Invalid time control \`${input}\`. Use \`minutes+increment\` (e.g. \`3+2\`), minutes (e.g. \`15\`), or a preset: bullet, blitz, rapid, classical.`,
+            };
+        }
+    }
+
+    if (initialSeconds <= 0) {
+        return {
+            ok: false,
+            error: 'Untimed games are not supported. Every match needs a clock (e.g. `10+0`).',
+        };
+    }
+    if (initialSeconds < 30 || initialSeconds > 180 * 60) {
+        return {
+            ok: false,
+            error: 'Initial time must be between 30 seconds (`0.5`) and 180 minutes.',
+        };
+    }
+    if (incrementSeconds < 0 || incrementSeconds > 60) {
+        return { ok: false, error: 'Increment must be between 0 and 60 seconds.' };
+    }
+
+    return {
+        ok: true,
+        value: {
+            initialSeconds,
+            incrementSeconds,
+            label: `${formatMinutes(initialSeconds)}+${incrementSeconds}`,
+            category: speedCategoryFor(initialSeconds, incrementSeconds),
+        },
+    };
+}
+
+function formatTimeControl(tc?: TimeControlInfo | string | null): string {
+    if (!tc) {
+        return DEFAULT_TIME_CONTROL_LABEL;
+    }
+    if (typeof tc === 'string') {
+        return tc;
+    }
+    const label = tc.label || `${formatMinutes(tc.initialSeconds)}+${tc.incrementSeconds}`;
+    return tc.category ? `${label} (${formatSpeedName(tc.category)})` : label;
+}
+
+function formatVariantWithEmoji(variant?: string | ChessVariantInfo | null): string {
+    const def = getVariantDefinition(variant);
+    return `${def?.emoji ? `${def.emoji} ` : ''}${formatVariantName(variant)}`;
+}
+
+const REASON_LABELS: Record<string, string> = {
+    checkmate: 'Checkmate',
+    timeout: 'Ran out of time',
+    timeout_vs_insufficient_material: 'Timeout vs. insufficient material',
+    king_of_the_hill: 'King reached the hill',
+    three_checks: 'Third check',
+    king_exploded: 'King exploded',
+    lost_all_pieces: 'Lost all pieces (wins)',
+    stalemated: 'Stalemated (wins)',
+    king_captured: 'King captured',
+    resignation: 'Resignation',
+    resign: 'Resignation',
+    agreement: 'Draw by agreement',
+    stalemate: 'Stalemate',
+    insufficient_material: 'Insufficient material',
+    threefold_repetition: 'Threefold repetition',
+    fifty_move_rule: 'Fifty-move rule',
+    forfeit: 'Forfeit',
+    admin: 'Admin decision',
+    abandoned: 'Abandoned',
+};
+
+export function formatResultReason(reason?: string | null): string {
+    if (!reason) {
+        return 'Completed';
+    }
+    const known = REASON_LABELS[reason.toLowerCase()];
+    if (known) {
+        return known;
+    }
+    const spaced = reason.replace(/_/g, ' ');
+    return spaced.charAt(0).toUpperCase() + spaced.slice(1);
+}
 
 export interface DiscordChessUser {
     id: string;
@@ -24,8 +284,17 @@ export interface PendingChallenge {
     opponentUsername: string;
     opponentDisplayName: string;
     preferredColor: ChessColorPreference;
+    /** Variant slug (defaults to standard for challenges created before variants existed). */
+    variant?: string;
+    /** Time control as accepted by the API, e.g. `{ initialSeconds: 180, incrementSeconds: 2 }`. */
+    timeControl?: TimeControlInfo;
     messageId?: string;
     createdAt: number;
+}
+
+export interface ChallengeGameOptions {
+    variant?: string;
+    timeControl?: TimeControlInfo;
 }
 
 export interface TrackedMatchPlayer {
@@ -46,6 +315,9 @@ export interface TrackedMatch {
     status: ApiMatchStatus;
     white: TrackedMatchPlayer;
     black: TrackedMatchPlayer;
+    variant?: string;
+    timeControlLabel?: string;
+    ratingPool?: string;
     createdAt: string;
     endedAt?: string | null;
     announcedEnd: boolean;
@@ -70,6 +342,9 @@ export interface StartGameResponse {
     status: ApiMatchStatus;
     gameUrl: string;
     spectateUrl: string;
+    timeControl?: TimeControlInfo;
+    variant?: ChessVariantInfo | string;
+    ratingPool?: string;
     players: {
         white: ApiPlayerStartInfo;
         black: ApiPlayerStartInfo;
@@ -124,6 +399,9 @@ export interface MatchStatusResponse {
     };
     state?: MatchStateSnapshot;
     result?: MatchResultInfo | null;
+    timeControl?: TimeControlInfo | string;
+    variant?: ChessVariantInfo | string;
+    ratingPool?: string;
     gameUrl: string;
     spectateUrl: string;
     createdAt: string;
@@ -143,8 +421,10 @@ export interface MatchResultRequest {
 }
 
 export interface LeaderboardEntry {
+    rank?: number;
     username: string;
     elo: number;
+    peakElo?: number;
     wins?: number;
     losses?: number;
     draws?: number;
@@ -153,8 +433,64 @@ export interface LeaderboardEntry {
 }
 
 export interface LeaderboardResponse {
+    variant?: string;
+    variantName?: string;
+    speed?: string;
+    pool?: string;
+    total?: number;
     leaderboard?: LeaderboardEntry[];
     players?: LeaderboardEntry[];
+    entries?: LeaderboardEntry[];
+}
+
+export interface LeaderboardQuery {
+    variant?: string;
+    speed?: string;
+    limit?: number;
+    offset?: number;
+}
+
+export interface LeaderboardPage {
+    entries: LeaderboardEntry[];
+    variant: string;
+    variantName: string;
+    speed: ChessSpeed;
+    limit: number;
+    offset: number;
+    total?: number;
+}
+
+export interface PlayerPoolRating {
+    pool: string;
+    variant: string;
+    speed: string;
+    elo: number;
+    peakElo?: number;
+    gamesPlayed?: number;
+    wins?: number;
+    losses?: number;
+    draws?: number;
+}
+
+export interface PlayerPoolQuery {
+    variant?: string;
+    speed?: string;
+}
+
+export interface ChessLoginCodeResponse {
+    code: string;
+    game?: string;
+    username: string;
+    externalId?: string;
+    expiresAt: string;
+    sessionTtlDays?: number;
+    loginUrl?: string;
+}
+
+export interface RevokeSessionsResponse {
+    ok: boolean;
+    username: string;
+    sessionsRevoked: number;
 }
 
 export interface PlayerStatsResponse {
@@ -168,6 +504,10 @@ export interface PlayerStatsResponse {
     draws?: number;
     currentStreak?: number;
     bestStreak?: number;
+    variant?: string;
+    variantName?: string;
+    speed?: string;
+    ratings?: PlayerPoolRating[];
     recentMatches?: Array<{
         matchId: string;
         opponent?: string;
@@ -363,9 +703,24 @@ export function createPendingChallenge(
     challenger: DiscordChessUser,
     opponent: DiscordChessUser,
     preferredColor: ChessColorPreference = 'random',
+    gameOptions: ChallengeGameOptions = {},
 ): { success: boolean; challenge?: PendingChallenge; error?: string } {
     if (challenger.id === opponent.id) {
         return { success: false, error: 'You cannot challenge yourself to a chess match.' };
+    }
+
+    const variant = normalizeVariant(gameOptions.variant);
+    if (!variant) {
+        return {
+            success: false,
+            error: `Unknown chess variant \`${gameOptions.variant}\`. Available: ${CHESS_VARIANTS.map((v) => v.slug).join(', ')}.`,
+        };
+    }
+
+    let timeControl = gameOptions.timeControl;
+    if (!timeControl) {
+        const parsed = parseTimeControl(undefined);
+        timeControl = parsed.ok ? parsed.value : undefined;
     }
 
     const store = loadChessStore();
@@ -394,6 +749,8 @@ export function createPendingChallenge(
         opponentUsername: opponent.username,
         opponentDisplayName: opponent.displayName || opponent.username,
         preferredColor,
+        variant,
+        timeControl,
         createdAt: Date.now(),
     };
 
@@ -536,6 +893,13 @@ export async function acceptPendingChallenge(
                 player1,
                 player2,
                 assignColors,
+                variant: challenge.variant || DEFAULT_CHESS_VARIANT,
+                timeControl: challenge.timeControl
+                    ? {
+                          initialSeconds: challenge.timeControl.initialSeconds,
+                          incrementSeconds: challenge.timeControl.incrementSeconds,
+                      }
+                    : DEFAULT_TIME_CONTROL_LABEL,
                 metadata: {
                     guildId: challenge.guildId,
                     channelId: challenge.channelId,
@@ -592,6 +956,14 @@ export async function acceptPendingChallenge(
         status: startResponse.status,
         white: whiteUser,
         black: blackUser,
+        variant: startResponse.variant
+            ? getVariantSlug(startResponse.variant)
+            : challenge.variant || DEFAULT_CHESS_VARIANT,
+        timeControlLabel:
+            startResponse.timeControl?.label ||
+            challenge.timeControl?.label ||
+            DEFAULT_TIME_CONTROL_LABEL,
+        ratingPool: startResponse.ratingPool,
         createdAt: startResponse.createdAt || new Date().toISOString(),
         endedAt: null,
         announcedEnd: false,
@@ -732,24 +1104,156 @@ export async function fetchActiveMatches(): Promise<ActiveMatchesResponse> {
     });
 }
 
-export async function fetchLeaderboard(limit = 10, offset = 0): Promise<LeaderboardEntry[]> {
-    const safeLimit = Math.min(50, Math.max(1, limit));
-    const safeOffset = Math.max(0, offset);
-    const data = await apiRequest<LeaderboardResponse | LeaderboardEntry[]>(
-        `/games/chess/leaderboard?limit=${safeLimit}&offset=${safeOffset}`,
-        { requireAuth: false },
-    );
-    if (Array.isArray(data)) {
-        return data;
+function resolvePoolQuery(query: PlayerPoolQuery): { variant: string; speed: ChessSpeed } {
+    const variant = normalizeVariant(query.variant);
+    if (!variant) {
+        throw new ChessApiError(
+            400,
+            `Unknown chess variant \`${query.variant}\`. Available: ${CHESS_VARIANTS.map((v) => v.slug).join(', ')}.`,
+        );
     }
-    return data.leaderboard ?? data.players ?? [];
+    const speed = normalizeSpeed(query.speed);
+    if (!speed) {
+        throw new ChessApiError(
+            400,
+            `Unknown speed \`${query.speed}\`. Available: ${CHESS_SPEEDS.join(', ')}.`,
+        );
+    }
+    return { variant, speed };
 }
 
-export async function fetchPlayerStats(username: string): Promise<PlayerStatsResponse> {
-    return apiRequest<PlayerStatsResponse>(
-        `/games/chess/players/${encodeURIComponent(username)}/stats`,
+/** Fetches one page of a rating pool's leaderboard (variant + speed). */
+export async function fetchLeaderboardPage(query: LeaderboardQuery = {}): Promise<LeaderboardPage> {
+    const { variant, speed } = resolvePoolQuery(query);
+    const limit = Math.min(50, Math.max(1, Math.floor(query.limit ?? 10)));
+    const offset = Math.max(0, Math.floor(query.offset ?? 0));
+    const params = new URLSearchParams({
+        variant,
+        speed,
+        limit: String(limit),
+        offset: String(offset),
+    });
+    const data = await apiRequest<LeaderboardResponse | LeaderboardEntry[]>(
+        `/games/chess/leaderboard?${params.toString()}`,
         { requireAuth: false },
     );
+
+    const entries = Array.isArray(data)
+        ? data
+        : (data.leaderboard ?? data.players ?? data.entries ?? []);
+    const meta = Array.isArray(data) ? {} : data;
+    const echoedVariant = normalizeVariant(meta.variant) ?? variant;
+
+    return {
+        entries,
+        variant: echoedVariant,
+        variantName: meta.variantName || formatVariantName(echoedVariant),
+        speed: normalizeSpeed(meta.speed) ?? speed,
+        limit,
+        offset,
+        total: typeof meta.total === 'number' ? meta.total : undefined,
+    };
+}
+
+export async function fetchLeaderboard(
+    limit = 10,
+    offset = 0,
+    pool: PlayerPoolQuery = {},
+): Promise<LeaderboardEntry[]> {
+    const page = await fetchLeaderboardPage({ ...pool, limit, offset });
+    return page.entries;
+}
+
+export async function fetchPlayerStats(
+    username: string,
+    pool: PlayerPoolQuery = {},
+): Promise<PlayerStatsResponse> {
+    const params = new URLSearchParams();
+    if (pool.variant || pool.speed) {
+        const resolved = resolvePoolQuery(pool);
+        params.set('variant', resolved.variant);
+        params.set('speed', resolved.speed);
+    }
+    const qs = params.toString();
+    return apiRequest<PlayerStatsResponse>(
+        `/games/chess/players/${encodeURIComponent(username)}/stats${qs ? `?${qs}` : ''}`,
+        { requireAuth: false },
+    );
+}
+
+/**
+ * Elo used for Elo-tier role rewards: the player's best current rating across every chess pool
+ * they have played, falling back to the rating of the requested pool.
+ */
+export function getBestPoolElo(stats: PlayerStatsResponse): number | undefined {
+    const rated = (stats.ratings ?? []).filter(
+        (r) => typeof r.elo === 'number' && (r.gamesPlayed ?? 1) > 0,
+    );
+    if (rated.length > 0) {
+        return Math.max(...rated.map((r) => r.elo));
+    }
+    return typeof stats.elo === 'number' ? stats.elo : undefined;
+}
+
+export function hasPlayedAnyRatedGame(stats: PlayerStatsResponse): boolean {
+    if ((stats.gamesPlayed ?? 0) > 0) {
+        return true;
+    }
+    return (stats.ratings ?? []).some((r) => (r.gamesPlayed ?? 0) > 0);
+}
+
+/**
+ * Issues a one-time site-wide login code (POST /bot/auth/code) whose loginUrl lands on the chess
+ * hub, or deep-links into `matchId` to log in and take the seat in one click.
+ */
+export async function issueChessLoginCode(params: {
+    username: string;
+    externalId: string;
+    matchId?: string;
+    ttlSeconds?: number;
+}): Promise<ChessLoginCodeResponse> {
+    const username = params.username.trim().slice(0, 32);
+    if (!username) {
+        throw new ChessApiError(400, 'A username is required to issue a login code.');
+    }
+    const body: Record<string, unknown> = {
+        username,
+        externalId: params.externalId,
+        game: 'chess',
+    };
+    if (params.matchId) {
+        body.matchId = params.matchId;
+    }
+    if (typeof params.ttlSeconds === 'number') {
+        body.ttlSeconds = Math.min(3600, Math.max(60, Math.floor(params.ttlSeconds)));
+    }
+    return apiRequest<ChessLoginCodeResponse>('/bot/auth/code', { method: 'POST', body });
+}
+
+/** Logs a user out of the web app on every device (POST /bot/auth/revoke). */
+export async function revokeWebSessions(username: string): Promise<RevokeSessionsResponse> {
+    return apiRequest<RevokeSessionsResponse>('/bot/auth/revoke', {
+        method: 'POST',
+        body: { username: username.trim().slice(0, 32) },
+    });
+}
+
+/** Returns which side the Discord user plays in a tracked match, if any. */
+export function getTrackedMatchSide(
+    matchId: string,
+    userId: string,
+): { match?: TrackedMatch; side?: 'white' | 'black' } {
+    const match = getTrackedMatchById(matchId);
+    if (!match) {
+        return {};
+    }
+    if (match.white.userId === userId) {
+        return { match, side: 'white' };
+    }
+    if (match.black.userId === userId) {
+        return { match, side: 'black' };
+    }
+    return { match };
 }
 
 export async function resolveMatchResult(
@@ -905,6 +1409,23 @@ export function buildChallengeEmbed(challenge: PendingChallenge): EmbedBuilder {
                 `**Challenger Color Preference:** ${colorLabel}\n\n` +
                 `Click **Accept** below or run \`/accept\` to start the match and receive your authentication codes.`,
         )
+        .addFields(
+            {
+                name: 'Variant',
+                value: formatVariantWithEmoji(challenge.variant),
+                inline: true,
+            },
+            {
+                name: 'Time Control',
+                value: formatTimeControl(challenge.timeControl),
+                inline: true,
+            },
+            {
+                name: 'Rules',
+                value: getVariantDefinition(challenge.variant)?.summary ?? 'Normal chess.',
+                inline: false,
+            },
+        )
         .setFooter({ text: `Challenge ID: ${challenge.id}` });
 }
 
@@ -931,6 +1452,12 @@ export function buildGameStartedEmbed(
 ): EmbedBuilder {
     const whiteElo = startResponse?.players.white.elo ?? 1200;
     const blackElo = startResponse?.players.black.elo ?? 1200;
+    const variant = startResponse?.variant ?? match.variant;
+    const timeControl = startResponse?.timeControl ?? match.timeControlLabel;
+    const fogNote =
+        getVariantSlug(variant) === 'fogofwar'
+            ? '\n🌫️ Fog of War: spectators see an empty board until the game ends.'
+            : '';
 
     return new EmbedBuilder()
         .setColor(Colors.Green)
@@ -941,14 +1468,22 @@ export function buildGameStartedEmbed(
                 `**White:** <@${match.white.userId}> (${match.white.username}, Elo ${whiteElo})\n` +
                 `**Black:** <@${match.black.userId}> (${match.black.username}, Elo ${blackElo})\n` +
                 `**Match ID:** \`${match.matchId}\`\n\n` +
-                `Players: click **Get My Code** below (or run \`/chess action:code\`) to receive your private authentication code.\n` +
-                `Spectators: open the game link or spectate link below to watch live.`,
+                `Players: click **Log In & Play** to be seated automatically (stays logged in for 90 days), or **Get My Code** for a one-off join code.\n` +
+                `The clock starts once both players are connected (or 5 minutes after creation).\n` +
+                `Spectators: open the game link or spectate link below to watch live.${fogNote}`,
         )
         .addFields(
+            { name: 'Variant', value: formatVariantWithEmoji(variant), inline: true },
+            { name: 'Time Control', value: formatTimeControl(timeControl), inline: true },
+            {
+                name: 'Rating Pool',
+                value: `\`${startResponse?.ratingPool || match.ratingPool || `chess:${getVariantSlug(variant)}:${typeof timeControl === 'object' && timeControl?.category ? timeControl.category : DEFAULT_CHESS_SPEED}`}\``,
+                inline: true,
+            },
             { name: 'Game Link', value: match.gameUrl, inline: false },
             { name: 'Spectate Link', value: match.spectateUrl, inline: false },
         )
-        .setFooter({ text: 'Komaru Chess • Enter your code on the game page to join' });
+        .setFooter({ text: 'Komaru Chess • Log in or enter your code on the game page to join' });
 }
 
 export function buildGameActionRow(
@@ -959,6 +1494,10 @@ export function buildGameActionRow(
     return new ActionRowBuilder<ButtonBuilder>().addComponents(
         new ButtonBuilder().setLabel('Open Game').setStyle(ButtonStyle.Link).setURL(gameUrl),
         new ButtonBuilder().setLabel('Spectate').setStyle(ButtonStyle.Link).setURL(spectateUrl),
+        new ButtonBuilder()
+            .setCustomId(`chess_login_${matchId}`)
+            .setLabel('Log In & Play')
+            .setStyle(ButtonStyle.Success),
         new ButtonBuilder()
             .setCustomId(`chess_code_${matchId}`)
             .setLabel('Get My Code')
@@ -997,8 +1536,14 @@ export function buildMatchStatusEmbed(
         : status.players.black.username;
     const turnLabel = status.state?.turn === 'b' ? 'Black' : 'White';
     const moveCount = status.state?.moveCount ?? 0;
-    const lastMove = status.state?.lastMove?.san ?? 'None';
+    const variantSlug = getVariantSlug(status.variant ?? tracked?.variant);
+    const isLive = status.status === 'waiting' || status.status === 'active';
+    // The bot summary is not masked for Fog of War, so never post a live position.
+    const hidePosition = variantSlug === 'fogofwar' && isLive;
+    const lastMove = hidePosition ? 'Hidden (Fog of War)' : (status.state?.lastMove?.san ?? 'None');
     const inCheck = status.state?.inCheck ? 'Yes' : 'No';
+    const lastMoveValue =
+        variantSlug === 'fogofwar' ? lastMove : `${lastMove} (In check: ${inCheck})`;
 
     const embed = new EmbedBuilder()
         .setColor(
@@ -1023,8 +1568,18 @@ export function buildMatchStatusEmbed(
                 inline: true,
             },
             {
-                name: 'Last Move / Check',
-                value: `${lastMove} (In check: ${inCheck})`,
+                name: variantSlug === 'fogofwar' ? 'Last Move' : 'Last Move / Check',
+                value: lastMoveValue,
+                inline: true,
+            },
+            {
+                name: 'Variant',
+                value: formatVariantWithEmoji(status.variant ?? tracked?.variant),
+                inline: true,
+            },
+            {
+                name: 'Time Control',
+                value: formatTimeControl(status.timeControl ?? tracked?.timeControlLabel),
                 inline: true,
             },
         );
@@ -1032,12 +1587,27 @@ export function buildMatchStatusEmbed(
     if (status.result?.winner) {
         embed.addFields({
             name: 'Result',
-            value: `${status.result.winner.toUpperCase()}${status.result.reason ? ` (${status.result.reason})` : ''}`,
+            value: `${status.result.winner.toUpperCase()}${status.result.reason ? ` (${formatResultReason(status.result.reason)})` : ''}`,
             inline: false,
         });
     }
 
-    if (status.state?.pgn) {
+    const checksGiven = (status.state as any)?.variantInfo?.checksGiven;
+    if (variantSlug === 'threecheck' && checksGiven) {
+        embed.addFields({
+            name: 'Checks Given',
+            value: `White ${checksGiven.white ?? 0} / Black ${checksGiven.black ?? 0} (3 to win)`,
+            inline: false,
+        });
+    }
+
+    if (hidePosition) {
+        embed.addFields({
+            name: 'Position',
+            value: '🌫️ Hidden while the Fog of War game is live. Revealed when it ends.',
+            inline: false,
+        });
+    } else if (status.state?.pgn) {
         const pgnPreview =
             status.state.pgn.length > 900
                 ? `${status.state.pgn.slice(0, 897)}...`
@@ -1054,7 +1624,7 @@ export function buildMatchEndedEmbed(
     tracked?: TrackedMatch,
 ): EmbedBuilder {
     const winner = status.result?.winner;
-    const reason = status.result?.reason || 'completed';
+    const reason = formatResultReason(status.result?.reason);
 
     let headline = 'Match Ended';
     if (status.status === 'aborted' || winner === 'abort') {
@@ -1091,6 +1661,21 @@ export function buildMatchEndedEmbed(
             { name: 'Match ID', value: `\`${status.matchId}\``, inline: true },
             { name: 'Reason', value: reason, inline: true },
             { name: 'Moves', value: String(status.state?.moveCount ?? 0), inline: true },
+            {
+                name: 'Variant',
+                value: formatVariantWithEmoji(status.variant ?? tracked?.variant),
+                inline: true,
+            },
+            {
+                name: 'Time Control',
+                value: formatTimeControl(status.timeControl ?? tracked?.timeControlLabel),
+                inline: true,
+            },
+            {
+                name: 'Rating Pool',
+                value: `\`${status.ratingPool || tracked?.ratingPool || 'n/a'}\``,
+                inline: true,
+            },
             { name: 'White', value: whiteLabel, inline: false },
             { name: 'Black', value: blackLabel, inline: false },
         )
@@ -1109,30 +1694,169 @@ export function buildActiveMatchesEmbed(matches: MatchStatusResponse[]): EmbedBu
 
     const lines = matches.slice(0, 15).map((m) => {
         const moves = m.state?.moveCount ?? 0;
-        return `• \`${m.matchId}\` — **${m.players.white.username}** vs **${m.players.black.username}** (${m.status}, ${moves} moves) — [Open](${m.gameUrl})`;
+        const tags = [
+            formatVariantName(m.variant),
+            m.timeControl ? formatTimeControl(m.timeControl) : null,
+        ]
+            .filter(Boolean)
+            .join(' · ');
+        return `• \`${m.matchId}\` — **${m.players.white.username}** vs **${m.players.black.username}** [${tags}] (${m.status}, ${moves} moves) — [Open](${m.gameUrl})`;
     });
 
     embed.setDescription(lines.join('\n'));
     return embed;
 }
 
-export function buildLeaderboardEmbed(entries: LeaderboardEntry[]): EmbedBuilder {
-    const embed = new EmbedBuilder().setColor(Colors.Gold).setTitle('Chess Elo Leaderboard');
+const RANK_MEDALS = ['🥇', '🥈', '🥉'];
+
+function poolTitle(variant?: string, speed?: string, variantName?: string): string {
+    return `${variantName || formatVariantName(variant)} · ${formatSpeedName(speed)}`;
+}
+
+export function buildLeaderboardEmbed(
+    entries: LeaderboardEntry[],
+    meta: Partial<LeaderboardPage> = {},
+): EmbedBuilder {
+    const variant = meta.variant ?? DEFAULT_CHESS_VARIANT;
+    const speed = meta.speed ?? DEFAULT_CHESS_SPEED;
+    const offset = meta.offset ?? 0;
+    const def = getVariantDefinition(variant);
+
+    const embed = new EmbedBuilder()
+        .setColor(Colors.Gold)
+        .setTitle(
+            `${def?.emoji ?? '♟️'} Chess Leaderboard — ${poolTitle(variant, speed, meta.variantName)}`,
+        )
+        .setFooter({
+            text: `Rating pool chess:${variant}:${speed} • Ratings are separate per variant and speed`,
+        });
 
     if (entries.length === 0) {
-        embed.setDescription('No ranked chess players found yet.');
+        embed.setDescription(
+            offset > 0
+                ? 'No more ranked players on this page.'
+                : 'No ranked players in this rating pool yet. Play a rated game to get on the board!',
+        );
         return embed;
     }
 
     const lines = entries.map((entry, idx) => {
+        const rank = entry.rank ?? offset + idx + 1;
+        const badge = rank <= 3 ? RANK_MEDALS[rank - 1] : `\`#${rank}\``;
         const w = entry.wins ?? 0;
         const l = entry.losses ?? 0;
         const d = entry.draws ?? 0;
-        return `**#${idx + 1}** \`${entry.username}\` — **${entry.elo}** Elo (${w}W / ${l}L / ${d}D)`;
+        const games = entry.gamesPlayed ?? w + l + d;
+        const winRate =
+            typeof entry.winRate === 'number'
+                ? entry.winRate <= 1
+                    ? Math.round(entry.winRate * 100)
+                    : Math.round(entry.winRate)
+                : games > 0
+                  ? Math.round((w / games) * 100)
+                  : 0;
+        const peak =
+            typeof entry.peakElo === 'number' && entry.peakElo > entry.elo
+                ? ` · peak ${entry.peakElo}`
+                : '';
+        return `${badge} **${entry.username}** — **${entry.elo}**${peak}\n   ${w}W / ${l}L / ${d}D · ${games} game${games === 1 ? '' : 's'} · ${winRate}% wins`;
     });
 
     embed.setDescription(lines.join('\n'));
+    const page = Math.floor(offset / Math.max(1, meta.limit ?? entries.length)) + 1;
+    embed.setAuthor({ name: `Page ${page}${meta.total ? ` · ${meta.total} players` : ''}` });
     return embed;
+}
+
+/**
+ * Interactive controls for a leaderboard message: variant select, speed select, and paging.
+ * Custom IDs encode the full query so the buttons survive bot restarts.
+ */
+export function buildLeaderboardComponents(
+    page: Pick<LeaderboardPage, 'variant' | 'speed' | 'limit' | 'offset'> & {
+        entryCount: number;
+        total?: number;
+    },
+): Array<ActionRowBuilder<StringSelectMenuBuilder> | ActionRowBuilder<ButtonBuilder>> {
+    const { variant, speed, limit, offset } = page;
+
+    const variantMenu = new StringSelectMenuBuilder()
+        .setCustomId(`chess_lbv:${speed}:${limit}`)
+        .setPlaceholder('Variant')
+        .addOptions(
+            CHESS_VARIANTS.map((v) => ({
+                label: v.name,
+                value: v.slug,
+                emoji: v.emoji,
+                description: v.summary.slice(0, 100),
+                default: v.slug === variant,
+            })),
+        );
+
+    const speedMenu = new StringSelectMenuBuilder()
+        .setCustomId(`chess_lbs:${variant}:${limit}`)
+        .setPlaceholder('Speed')
+        .addOptions(
+            CHESS_SPEEDS.map((sp) => ({
+                label: formatSpeedName(sp),
+                value: sp,
+                default: sp === speed,
+            })),
+        );
+
+    const hasNext =
+        typeof page.total === 'number' ? offset + limit < page.total : page.entryCount >= limit;
+    const paging = new ActionRowBuilder<ButtonBuilder>().addComponents(
+        new ButtonBuilder()
+            .setCustomId(`chess_lb:${variant}:${speed}:${Math.max(0, offset - limit)}:${limit}`)
+            .setLabel('◀ Previous')
+            .setStyle(ButtonStyle.Secondary)
+            .setDisabled(offset <= 0),
+        new ButtonBuilder()
+            .setCustomId(`chess_lb:${variant}:${speed}:${offset + limit}:${limit}`)
+            .setLabel('Next ▶')
+            .setStyle(ButtonStyle.Secondary)
+            .setDisabled(!hasNext),
+    );
+
+    return [
+        new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(variantMenu),
+        new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(speedMenu),
+        paging,
+    ];
+}
+
+/** Parses leaderboard component custom IDs back into a query. */
+export function parseLeaderboardCustomId(
+    customId: string,
+    selectedValue?: string,
+): LeaderboardQuery | undefined {
+    const parts = customId.split(':');
+    if (parts[0] === 'chess_lb' && parts.length === 5) {
+        return {
+            variant: parts[1],
+            speed: parts[2],
+            offset: parseInt(parts[3], 10) || 0,
+            limit: parseInt(parts[4], 10) || 10,
+        };
+    }
+    if (parts[0] === 'chess_lbv' && parts.length === 3 && selectedValue) {
+        return {
+            variant: selectedValue,
+            speed: parts[1],
+            offset: 0,
+            limit: parseInt(parts[2], 10) || 10,
+        };
+    }
+    if (parts[0] === 'chess_lbs' && parts.length === 3 && selectedValue) {
+        return {
+            variant: parts[1],
+            speed: selectedValue,
+            offset: 0,
+            limit: parseInt(parts[2], 10) || 10,
+        };
+    }
+    return undefined;
 }
 
 export function buildPlayerStatsEmbed(stats: PlayerStatsResponse): EmbedBuilder {
@@ -1141,10 +1865,16 @@ export function buildPlayerStatsEmbed(stats: PlayerStatsResponse): EmbedBuilder 
     const losses = stats.losses ?? 0;
     const draws = stats.draws ?? 0;
     const games = stats.gamesPlayed ?? wins + losses + draws;
+    const pool = poolTitle(stats.variant, stats.speed, stats.variantName);
 
-    return new EmbedBuilder()
+    const embed = new EmbedBuilder()
         .setColor(Colors.Blue)
         .setTitle(`Chess Stats: ${stats.username}`)
+        .setDescription(
+            games > 0
+                ? `Showing the **${pool}** rating pool.`
+                : `No rated games in the **${pool}** pool yet (unrated default 1200).`,
+        )
         .addFields(
             { name: 'Elo', value: String(stats.elo), inline: true },
             { name: 'Peak Elo', value: String(peak), inline: true },
@@ -1153,6 +1883,76 @@ export function buildPlayerStatsEmbed(stats: PlayerStatsResponse): EmbedBuilder 
             { name: 'Current Streak', value: String(stats.currentStreak ?? 0), inline: true },
             { name: 'Best Streak', value: String(stats.bestStreak ?? 0), inline: true },
         );
+
+    const ratings = (stats.ratings ?? []).filter((r) => (r.gamesPlayed ?? 1) > 0);
+    if (ratings.length > 0) {
+        const lines = ratings
+            .slice()
+            .sort((a, b) => b.elo - a.elo)
+            .slice(0, 15)
+            .map((r) => {
+                const def = getVariantDefinition(r.variant);
+                const record = `${r.wins ?? 0}W/${r.losses ?? 0}L/${r.draws ?? 0}D`;
+                const peakText =
+                    typeof r.peakElo === 'number' && r.peakElo > r.elo ? `, peak ${r.peakElo}` : '';
+                return `${def?.emoji ?? '♟️'} ${formatVariantName(r.variant)} · ${formatSpeedName(r.speed)} — **${r.elo}**${peakText} (${r.gamesPlayed ?? 0} games, ${record})`;
+            });
+        embed.addFields({
+            name: 'All Ratings',
+            value: lines.join('\n').slice(0, 1024),
+            inline: false,
+        });
+    }
+
+    const recent = (stats.recentMatches ?? []).slice(0, 5);
+    if (recent.length > 0) {
+        const lines = recent.map((m) => {
+            const delta =
+                typeof m.eloChange === 'number'
+                    ? ` (${m.eloChange >= 0 ? '+' : ''}${m.eloChange})`
+                    : '';
+            return `• ${m.result ?? '?'} vs ${m.opponent ?? 'unknown'}${delta}`;
+        });
+        embed.addFields({ name: 'Recent Matches', value: lines.join('\n'), inline: false });
+    }
+
+    return embed;
+}
+
+export function buildChessLoginEmbed(data: ChessLoginCodeResponse, matchId?: string): EmbedBuilder {
+    const expiresMs = Date.parse(data.expiresAt);
+    const expiryText = Number.isFinite(expiresMs)
+        ? `<t:${Math.floor(expiresMs / 1000)}:R>`
+        : data.expiresAt;
+    const sessionDays = data.sessionTtlDays ?? 90;
+
+    return new EmbedBuilder()
+        .setTitle('Chess Login Code')
+        .setColor(Colors.Blurple)
+        .setDescription(
+            (matchId
+                ? `Click **Log In & Play** to log in and take your seat in match \`${matchId}\` in one click.`
+                : 'Click **Log In** to log in on the chess hub, or type the code into the login box there or on a match page.') +
+                `\n\nOnce logged in you are seated automatically in your matches (no per-match code needed) and stay logged in for ${sessionDays} days of activity. The login also works for GregTower.`,
+        )
+        .addFields(
+            { name: 'Username', value: data.username, inline: true },
+            { name: 'One-Time Code', value: `\`${data.code}\``, inline: true },
+            { name: 'Expires', value: expiryText, inline: true },
+        )
+        .setFooter({ text: 'Single-use code. Do not share this code or link with anyone.' });
+}
+
+export function buildChessLoginActionRow(
+    loginUrl: string,
+    matchId?: string,
+): ActionRowBuilder<ButtonBuilder> {
+    return new ActionRowBuilder<ButtonBuilder>().addComponents(
+        new ButtonBuilder()
+            .setLabel(matchId ? 'Log In & Play' : 'Log In')
+            .setStyle(ButtonStyle.Link)
+            .setURL(loginUrl),
+    );
 }
 
 function createDefaultGuildRoleConfig(): GuildChessRoleConfig {
@@ -1548,13 +2348,17 @@ export async function syncChessRolesAfterMatch(
             continue;
         }
 
-        let elo = side.info.eloAfter ?? side.info.elo;
-        if (typeof elo !== 'number' && roleConfig.eloTiers.length > 0) {
+        // Ratings are per variant + speed pool; Elo tiers use the player's best pool rating.
+        let elo: number | undefined = side.info.eloAfter ?? side.info.elo;
+        if (roleConfig.eloTiers.length > 0) {
             try {
                 const stats = await fetchPlayerStats(side.info.username);
-                elo = stats.elo;
+                const best = getBestPoolElo(stats);
+                if (typeof best === 'number') {
+                    elo = typeof elo === 'number' ? Math.max(elo, best) : best;
+                }
             } catch {
-                elo = undefined;
+                // Fall back to the Elo reported for this match
             }
         }
 

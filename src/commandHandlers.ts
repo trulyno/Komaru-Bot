@@ -1,6 +1,25 @@
 const { REST, Routes } = require('discord.js');
 import { logger } from './logger';
 import { commandRegistry } from './commandRegistry';
+import { config } from './config';
+
+/**
+ * Bot-admin check shared by admin slash commands and `!` text commands: the configured bot
+ * owner, or a guild member with the Administrator permission.
+ */
+export function hasBotAdminAccess(params: {
+    userId?: string;
+    member?: any;
+    memberPermissions?: any;
+}): boolean {
+    if (params.userId && config.env.botOwnerId && params.userId === config.env.botOwnerId) {
+        return true;
+    }
+    if (params.memberPermissions?.has?.('Administrator')) {
+        return true;
+    }
+    return Boolean(params.member?.permissions?.has?.('Administrator'));
+}
 
 export async function syncCommands(
     token: string,

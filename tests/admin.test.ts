@@ -2,7 +2,7 @@ import assert from 'node:assert';
 import path from 'node:path';
 import adminModule from '../src/modules/admin';
 import { commandRegistry } from '../src/commandRegistry';
-import { cleanAndSyncCommands } from '../src/commandHandlers';
+import { cleanAndSyncCommands, hasBotAdminAccess } from '../src/commandHandlers';
 import { config } from '../src/config';
 import { moduleLoader } from '../src/moduleLoader';
 import { runTestCase } from './testHarness';
@@ -14,12 +14,10 @@ async function runAdminTests(): Promise<void> {
         const mockClient = { user: { id: 'mock_client_123' } };
         await adminModule.register(mockClient, moduleLoader.createContext(mockClient));
 
-        const cleanCmd = commandRegistry.get('cleancommands');
-        assert.ok(cleanCmd, 'cleancommands should be registered in commandRegistry');
-        assert.strictEqual(cleanCmd.name, 'cleancommands');
-
-        const syncCmd = commandRegistry.get('synccommands');
-        assert.ok(syncCmd, 'synccommands should be registered');
+        // Lifecycle commands are admin-only `!` text commands, not slash commands
+        for (const name of ['synccommands', 'cleancommands', 'restartbot', 'stopbot']) {
+            assert.strictEqual(commandRegistry.get(name), undefined, `/${name} should not exist`);
+        }
 
         const enableCmd = commandRegistry.get('module_enable');
         assert.ok(enableCmd, 'module_enable should be registered');
@@ -38,6 +36,17 @@ async function runAdminTests(): Promise<void> {
 
         const listCmd = commandRegistry.get('module_list');
         assert.ok(listCmd, 'module_list should be registered');
+    });
+
+    await runTestCase('hasBotAdminAccess gates ! admin text commands', async () => {
+        const admin = { permissions: { has: (p: string) => p === 'Administrator' } };
+        const regular = { permissions: { has: () => false } };
+        assert.strictEqual(hasBotAdminAccess({ userId: 'u1', member: admin }), true);
+        assert.strictEqual(hasBotAdminAccess({ userId: 'u2', member: regular }), false);
+        assert.strictEqual(hasBotAdminAccess({ userId: 'u3' }), false);
+        if (config.env.botOwnerId) {
+            assert.strictEqual(hasBotAdminAccess({ userId: config.env.botOwnerId }), true);
+        }
     });
 
     await runTestCase('admin module_enable and module_disable execution', async () => {

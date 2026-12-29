@@ -1,22 +1,16 @@
 import { EmbedBuilder } from 'discord.js';
-import { logger } from '../logger';
-import { cleanAndSyncCommands, restartBot, stopBot, syncCommands } from '../commandHandlers';
+import { hasBotAdminAccess } from '../commandHandlers';
 import { commandRegistry } from '../commandRegistry';
 import { config } from '../config';
 import { BotModule, moduleLoader } from '../moduleLoader';
 import { UNBLOCKABLE_MODULES } from '../services/moduleConfigService';
 
 function checkAdmin(interaction: any): boolean {
-    if (interaction.user?.id && interaction.user.id === config.env.botOwnerId) {
-        return true;
-    }
-    if (interaction.memberPermissions?.has?.('Administrator')) {
-        return true;
-    }
-    if (interaction.member?.permissions?.has?.('Administrator')) {
-        return true;
-    }
-    return false;
+    return hasBotAdminAccess({
+        userId: interaction.user?.id,
+        member: interaction.member,
+        memberPermissions: interaction.memberPermissions,
+    });
 }
 
 const moduleDefinition: BotModule = {
@@ -26,28 +20,8 @@ const moduleDefinition: BotModule = {
         summary: 'Server administration and bot management utilities',
         description:
             'Allows Discord administrators to enable/disable modules per guild and per channel, sync slash commands, and control the bot runtime.',
-        usage: '/module_enable <module> | /module_disable <module> | /module_channel_disable <module> [channel]',
+        usage: '/module_enable <module> | /module_disable <module> | /module_channel_disable <module> [channel] | !synccommands | !cleancommands | !restartbot | !stopbot',
         commands: [
-            {
-                name: 'synccommands',
-                description: 'Sync slash commands with Discord REST API',
-                usage: '/synccommands',
-            },
-            {
-                name: 'cleancommands',
-                description: 'Clear all registered commands and re-sync from scratch',
-                usage: '/cleancommands',
-            },
-            {
-                name: 'restartbot',
-                description: 'Restart the bot process',
-                usage: '/restartbot',
-            },
-            {
-                name: 'stopbot',
-                description: 'Gracefully terminate the bot process',
-                usage: '/stopbot',
-            },
             {
                 name: 'module_list',
                 description: 'List all loaded bot modules with descriptions',
@@ -87,88 +61,10 @@ const moduleDefinition: BotModule = {
             '/module_channel_enable module:calculator channel:#general',
         ],
     },
-    register: async (client: any) => {
-        commandRegistry.register({
-            name: 'synccommands',
-            description: 'Sync slash commands',
-            handler: async (interaction: any) => {
-                if (!checkAdmin(interaction)) {
-                    await interaction.reply({
-                        content: 'You do not have permission to use this command.',
-                        ephemeral: true,
-                    });
-                    return;
-                }
-
-                await interaction.deferReply({ ephemeral: true });
-                try {
-                    const guildId = config.env.discordGuildId;
-                    await syncCommands(config.env.discordToken, client?.user?.id, guildId);
-                    await interaction.editReply('Slash commands synced.');
-                } catch (error) {
-                    logger.error(`Failed to sync commands: ${error}`);
-                    await interaction.editReply('Unable to sync commands.');
-                }
-            },
-        });
-
-        commandRegistry.register({
-            name: 'cleancommands',
-            description: 'Clean all slash commands and re-register from command registry',
-            handler: async (interaction: any) => {
-                if (!checkAdmin(interaction)) {
-                    await interaction.reply({
-                        content: 'You do not have permission to use this command.',
-                        ephemeral: true,
-                    });
-                    return;
-                }
-
-                await interaction.deferReply({ ephemeral: true });
-                try {
-                    const guildId = config.env.discordGuildId;
-                    await cleanAndSyncCommands(config.env.discordToken, client?.user?.id, guildId);
-                    await interaction.editReply('Slash commands cleaned and re-registered.');
-                } catch (error) {
-                    logger.error(`Failed to clean and re-register commands: ${error}`);
-                    await interaction.editReply('Unable to clean and re-register commands.');
-                }
-            },
-        });
-
-        commandRegistry.register({
-            name: 'restartbot',
-            description: 'Restart the bot',
-            handler: async (interaction: any) => {
-                if (!checkAdmin(interaction)) {
-                    await interaction.reply({
-                        content: 'You do not have permission to use this command.',
-                        ephemeral: true,
-                    });
-                    return;
-                }
-
-                await interaction.reply({ content: 'Restarting bot...', ephemeral: true });
-                await restartBot();
-            },
-        });
-
-        commandRegistry.register({
-            name: 'stopbot',
-            description: 'Stop the bot',
-            handler: async (interaction: any) => {
-                if (!checkAdmin(interaction)) {
-                    await interaction.reply({
-                        content: 'You do not have permission to use this command.',
-                        ephemeral: true,
-                    });
-                    return;
-                }
-
-                await interaction.reply({ content: 'Stopping bot...', ephemeral: true });
-                await stopBot();
-            },
-        });
+    register: async () => {
+        // Bot lifecycle (sync/clean commands, restart, stop) is handled by the `!synccommands`,
+        // `!cleancommands`, `!restartbot` and `!stopbot` text commands in src/index.ts. They keep
+        // working even when the slash command sync itself fails.
 
         // Module Management Commands
         commandRegistry.register({

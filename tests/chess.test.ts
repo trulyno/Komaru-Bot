@@ -6,6 +6,8 @@ import chessModule from '../src/modules/chess';
 import {
     acceptPendingChallenge,
     buildActiveMatchesEmbed,
+    buildChessLoginEmbed,
+    buildLeaderboardComponents,
     buildChallengeActionRow,
     buildChallengeEmbed,
     buildChessRolesConfigEmbed,
@@ -20,14 +22,23 @@ import {
     createPendingChallenge,
     declinePendingChallenge,
     fetchLeaderboard,
+    fetchLeaderboardPage,
     fetchMatchStatus,
     fetchPlayerStats,
+    formatResultReason,
+    getBestPoolElo,
     getGuildChessRoleConfig,
     getLatestMatchForUser,
     getPendingChallengeForUser,
     getPlayerCodeForMatch,
     getTrackedMatchById,
+    getTrackedMatchSide,
+    issueChessLoginCode,
+    normalizeVariant,
+    parseLeaderboardCustomId,
+    parseTimeControl,
     pollAndAnnounceEndedMatches,
+    revokeWebSessions,
     removeEloRole,
     resetChessApiConfig,
     resetChessDataDir,
@@ -66,7 +77,7 @@ async function runSuite(): Promise<void> {
 
     try {
         await runTestCase(
-            'module registers /challenge, /accept, /chess, /chess_mod, stats & leaderboard',
+            'module registers /challenge, /accept, /chess and /chess_mod',
             async () => {
                 const mockClient = {
                     on: () => {},
@@ -79,17 +90,21 @@ async function runSuite(): Promise<void> {
                 );
                 assert.ok(commandRegistry.get('accept'), 'accept command should be registered');
                 assert.ok(commandRegistry.get('chess'), 'chess command should be registered');
-                assert.ok(
-                    commandRegistry.get('chess_stats'),
-                    'chess_stats command should be registered',
-                );
-                assert.ok(
-                    commandRegistry.get('chess_leaderboard'),
-                    'chess_leaderboard command should be registered',
-                );
+                // Stats and leaderboard are /chess actions now
+                assert.strictEqual(commandRegistry.get('chess_stats'), undefined);
+                assert.strictEqual(commandRegistry.get('chess_leaderboard'), undefined);
+                const chessOptions = commandRegistry.get('chess')?.options ?? [];
+                assert.ok(chessOptions.some((o) => o.name === 'page'));
                 assert.ok(
                     commandRegistry.get('chess_mod'),
                     'chess_mod command should be registered',
+                );
+                assert.strictEqual(commandRegistry.get('chess_login'), undefined);
+                assert.strictEqual(commandRegistry.get('chess_logout'), undefined);
+                // Discord rejects the whole sync above 100 global slash commands
+                assert.ok(
+                    commandRegistry.getAll().length <= 100,
+                    `too many slash commands: ${commandRegistry.getAll().length}`,
                 );
             },
         );
@@ -194,6 +209,11 @@ async function runSuite(): Promise<void> {
                 assert.strictEqual(accepted.success, true);
                 assert.strictEqual(capturedAuth, 'Bearer test-secret-key');
                 assert.strictEqual(capturedBody.assignColors, 'ordered');
+                assert.strictEqual(capturedBody.variant, 'standard');
+                assert.deepStrictEqual(capturedBody.timeControl, {
+                    initialSeconds: 600,
+                    incrementSeconds: 0,
+                });
                 assert.strictEqual(accepted.match?.matchId, 'k9Xp2_mQ8vR1aB4c');
                 assert.strictEqual(accepted.match?.white.userId, 'u10');
                 assert.strictEqual(accepted.match?.black.userId, 'u20');
@@ -224,9 +244,328 @@ async function runSuite(): Promise<void> {
                     accepted.match!.spectateUrl,
                 );
                 assert.ok(startedEmbed.data.url?.includes('k9Xp2_mQ8vR1aB4c'));
-                assert.strictEqual(actionRow.components.length, 3);
+                assert.strictEqual(actionRow.components.length, 4);
+                assert.strictEqual(getTrackedMatchSide('k9Xp2_mQ8vR1aB4c', 'u20').side, 'black');
+                assert.strictEqual(getTrackedMatchSide('k9Xp2_mQ8vR1aB4c', 'u99').side, undefined);
             },
         );
+
+        await runTestCase('variant and time control parsing', async () => {
+            assert.strictEqual(normalizeVariant(undefined), 'standard');
+            assert.strictEqual(normalizeVariant('King-of-the-Hill'), 'kingofthehill');
+            assert.strictEqual(normalizeVariant('3check'), 'threecheck');
+            assert.strictEqual(normalizeVariant('Three_Check'), 'threecheck');
+            assert.strictEqual(normalizeVariant('dark chess'), 'fogofwar');
+            assert.strictEqual(normalizeVariant('giveaway'), 'antichess');
+            assert.strictEqual(normalizeVariant('crazyhouse'), undefined);
+
+            const def = parseTimeControl(undefined);
+            assert.ok(def.ok && def.value.label === '10+0' && def.value.category === 'rapid');
+            const tc = parseTimeControl('3+2');
+            assert.ok(tc.ok);
+            assert.strictEqual(tc.value.initialSeconds, 180);
+            assert.strictEqual(tc.value.incrementSeconds, 2);
+            assert.strictEqual(tc.value.category, 'blitz'); // 180 + 80 = 260 s
+            const half = parseTimeControl('0.5+0');
+            assert.ok(
+                half.ok && half.value.initialSeconds === 30 && half.value.category === 'bullet',
+            );
+            const mins = parseTimeControl('15');
+            assert.ok(mins.ok && mins.value.label === '15+0' && mins.value.category === 'rapid');
+            const preset = parseTimeControl('Classical');
+            assert.ok(preset.ok && preset.value.initialSeconds === 1800);
+            assert.strictEqual(parseTimeControl('untimed').ok, false);
+            assert.strictEqual(parseTimeControl('0').ok, false);
+            assert.strictEqual(parseTimeControl('0.25+0').ok, false); // < 30 s
+            assert.strictEqual(parseTimeControl('181+0').ok, false);
+            assert.strictEqual(parseTimeControl('5+61').ok, false);
+            assert.strictEqual(parseTimeControl('fast').ok, false);
+        });
+
+        await runTestCase(
+            'challenge with variant and time control is sent to the API',
+            async () => {
+                let capturedBody: any;
+                setChessApiConfigForTesting({
+                    baseUrl: 'https://games.trulyno.dev/api/v1',
+                    apiKey: 'test-secret-key',
+                    fetchImpl: createMockFetch((url, init) => {
+                        if (url.endsWith('/games/start')) {
+                            capturedBody = JSON.parse(String(init?.body || '{}'));
+                            return {
+                                status: 201,
+                                body: {
+                                    matchId: 'atomic_1',
+                                    game: 'chess',
+                                    status: 'waiting',
+                                    gameUrl: 'https://games.trulyno.dev/game/chess/atomic_1',
+                                    spectateUrl:
+                                        'https://games.trulyno.dev/spectate/chess/atomic_1',
+                                    timeControl: {
+                                        initialSeconds: 180,
+                                        incrementSeconds: 2,
+                                        label: '3+2',
+                                        category: 'blitz',
+                                    },
+                                    variant: { slug: 'atomic', name: 'Atomic' },
+                                    ratingPool: 'chess:atomic:blitz',
+                                    players: {
+                                        white: {
+                                            playerId: 'W',
+                                            code: 'W',
+                                            username: 'carol',
+                                            elo: 1200,
+                                            url: 'https://x/w',
+                                        },
+                                        black: {
+                                            playerId: 'B',
+                                            code: 'B',
+                                            username: 'dave',
+                                            elo: 1200,
+                                            url: 'https://x/b',
+                                        },
+                                    },
+                                    createdAt: '2026-12-17T12:00:00.000Z',
+                                },
+                            };
+                        }
+                        return { status: 404, body: { error: 'Not found' } };
+                    }),
+                });
+
+                const carol = { id: 'u30', username: 'carol' };
+                const dave = { id: 'u40', username: 'dave' };
+                const badVariant = createPendingChallenge('g3', 'c3', carol, dave, 'random', {
+                    variant: 'crazyhouse',
+                });
+                assert.strictEqual(badVariant.success, false);
+
+                const tc = parseTimeControl('3+2');
+                assert.ok(tc.ok);
+                const created = createPendingChallenge('g3', 'c3', carol, dave, 'white', {
+                    variant: 'Atomic',
+                    timeControl: tc.value,
+                });
+                assert.ok(created.challenge);
+                assert.strictEqual(created.challenge.variant, 'atomic');
+                const challengeEmbed = buildChallengeEmbed(created.challenge);
+                const fieldText = JSON.stringify(challengeEmbed.data.fields);
+                assert.ok(fieldText.includes('Atomic'));
+                assert.ok(fieldText.includes('3+2'));
+
+                const accepted = await acceptPendingChallenge(created.challenge.id, 'u40');
+                assert.strictEqual(accepted.success, true);
+                assert.strictEqual(capturedBody.variant, 'atomic');
+                assert.deepStrictEqual(capturedBody.timeControl, {
+                    initialSeconds: 180,
+                    incrementSeconds: 2,
+                });
+                assert.strictEqual(accepted.match?.variant, 'atomic');
+                assert.strictEqual(accepted.match?.timeControlLabel, '3+2');
+                assert.strictEqual(accepted.match?.ratingPool, 'chess:atomic:blitz');
+                const startedText = JSON.stringify(
+                    buildGameStartedEmbed(accepted.match!, accepted.startResponse).data,
+                );
+                assert.ok(startedText.includes('chess:atomic:blitz'));
+            },
+        );
+
+        await runTestCase('Fog of War live status hides the position', async () => {
+            const base = {
+                matchId: 'fog_1',
+                game: 'chess',
+                players: { white: { username: 'a' }, black: { username: 'b' } },
+                state: {
+                    fen: 'secret',
+                    pgn: '1. e4 e5',
+                    moveCount: 2,
+                    turn: 'w' as const,
+                    lastMove: { from: 'e7', to: 'e5', san: 'e5', piece: 'p', color: 'b' as const },
+                },
+                variant: { slug: 'fogofwar', name: 'Fog of War' },
+                gameUrl: 'https://x/game',
+                spectateUrl: 'https://x/spec',
+                createdAt: '2026-12-17T12:00:00.000Z',
+            };
+            const live = JSON.stringify(
+                buildMatchStatusEmbed({ ...base, status: 'active' }).data.fields,
+            );
+            assert.ok(!live.includes('1. e4 e5'));
+            assert.ok(!live.includes('e5 ('));
+            const ended = JSON.stringify(
+                buildMatchStatusEmbed({ ...base, status: 'finished' }).data.fields,
+            );
+            assert.ok(ended.includes('1. e4 e5'));
+            assert.strictEqual(formatResultReason('king_captured'), 'King captured');
+            assert.strictEqual(formatResultReason('some_new_reason'), 'Some new reason');
+        });
+
+        await runTestCase('pool leaderboards, per-pool stats, and login codes', async () => {
+            const requested: string[] = [];
+            let loginBody: any;
+            let revokeBody: any;
+            setChessApiConfigForTesting({
+                baseUrl: 'https://games.trulyno.dev/api/v1',
+                apiKey: 'test-secret-key',
+                fetchImpl: createMockFetch((url, init) => {
+                    requested.push(url);
+                    if (url.includes('/games/chess/leaderboard')) {
+                        return {
+                            status: 200,
+                            body: {
+                                variant: 'threecheck',
+                                variantName: 'Three-check',
+                                speed: 'blitz',
+                                leaderboard: [
+                                    {
+                                        rank: 3,
+                                        username: 'zed',
+                                        elo: 1400,
+                                        wins: 3,
+                                        losses: 1,
+                                        draws: 0,
+                                        gamesPlayed: 4,
+                                    },
+                                    {
+                                        rank: 4,
+                                        username: 'amy',
+                                        elo: 1300,
+                                        wins: 1,
+                                        losses: 1,
+                                        draws: 0,
+                                        gamesPlayed: 2,
+                                    },
+                                ],
+                            },
+                        };
+                    }
+                    if (url.includes('/players/zed/stats')) {
+                        return {
+                            status: 200,
+                            body: {
+                                username: 'zed',
+                                elo: 1400,
+                                gamesPlayed: 4,
+                                wins: 3,
+                                losses: 1,
+                                draws: 0,
+                                variant: 'threecheck',
+                                speed: 'blitz',
+                                ratings: [
+                                    {
+                                        pool: 'chess:threecheck:blitz',
+                                        variant: 'threecheck',
+                                        speed: 'blitz',
+                                        elo: 1400,
+                                        gamesPlayed: 4,
+                                        wins: 3,
+                                        losses: 1,
+                                        draws: 0,
+                                    },
+                                    {
+                                        pool: 'chess:atomic:bullet',
+                                        variant: 'atomic',
+                                        speed: 'bullet',
+                                        elo: 1550,
+                                        gamesPlayed: 9,
+                                        wins: 8,
+                                        losses: 1,
+                                        draws: 0,
+                                    },
+                                ],
+                            },
+                        };
+                    }
+                    if (url.endsWith('/bot/auth/code')) {
+                        loginBody = JSON.parse(String(init?.body || '{}'));
+                        return {
+                            status: 201,
+                            body: {
+                                code: 'A7K9M2P4Q8',
+                                game: 'chess',
+                                username: loginBody.username,
+                                externalId: loginBody.externalId,
+                                expiresAt: '2026-12-17T12:40:00.000Z',
+                                sessionTtlDays: 90,
+                                loginUrl: `https://games.trulyno.dev/game/chess/${loginBody.matchId}?loginCode=A7K9M2P4Q8`,
+                            },
+                        };
+                    }
+                    if (url.endsWith('/bot/auth/revoke')) {
+                        revokeBody = JSON.parse(String(init?.body || '{}'));
+                        return {
+                            status: 200,
+                            body: { ok: true, username: 'zed', sessionsRevoked: 2 },
+                        };
+                    }
+                    return { status: 404, body: { error: 'Not found' } };
+                }),
+            });
+
+            const page = await fetchLeaderboardPage({
+                variant: '3check',
+                speed: 'blitz',
+                limit: 2,
+                offset: 2,
+            });
+            assert.ok(requested[0].includes('variant=threecheck'));
+            assert.ok(requested[0].includes('speed=blitz'));
+            assert.ok(requested[0].includes('limit=2'));
+            assert.ok(requested[0].includes('offset=2'));
+            assert.strictEqual(page.variantName, 'Three-check');
+            const lbEmbed = buildLeaderboardEmbed(page.entries, page);
+            assert.ok(lbEmbed.data.title?.includes('Three-check'));
+            assert.ok(lbEmbed.data.title?.includes('Blitz'));
+            assert.ok(lbEmbed.data.description?.includes('🥉 **zed**'));
+            assert.ok(lbEmbed.data.description?.includes('`#4` **amy**'));
+
+            const rows = buildLeaderboardComponents({ ...page, entryCount: page.entries.length });
+            assert.strictEqual(rows.length, 3);
+            const paging = rows[2].toJSON() as any;
+            assert.strictEqual(paging.components[0].custom_id, 'chess_lb:threecheck:blitz:0:2');
+            assert.strictEqual(paging.components[1].custom_id, 'chess_lb:threecheck:blitz:4:2');
+            assert.deepStrictEqual(parseLeaderboardCustomId('chess_lb:threecheck:blitz:4:2'), {
+                variant: 'threecheck',
+                speed: 'blitz',
+                offset: 4,
+                limit: 2,
+            });
+            assert.deepStrictEqual(parseLeaderboardCustomId('chess_lbv:blitz:10', 'atomic'), {
+                variant: 'atomic',
+                speed: 'blitz',
+                offset: 0,
+                limit: 10,
+            });
+
+            await assert.rejects(() => fetchLeaderboardPage({ variant: 'crazyhouse' }));
+            await assert.rejects(() => fetchLeaderboardPage({ speed: 'hyperbullet' }));
+
+            const stats = await fetchPlayerStats('zed', { variant: 'threecheck', speed: 'blitz' });
+            assert.ok(requested[requested.length - 1].includes('variant=threecheck'));
+            assert.strictEqual(getBestPoolElo(stats), 1550);
+            const statsText = JSON.stringify(buildPlayerStatsEmbed(stats).data);
+            assert.ok(statsText.includes('All Ratings'));
+            assert.ok(statsText.includes('Atomic · Bullet'));
+
+            const login = await issueChessLoginCode({
+                username: 'zed',
+                externalId: 'u77',
+                matchId: 'm1',
+            });
+            assert.deepStrictEqual(loginBody, {
+                username: 'zed',
+                externalId: 'u77',
+                game: 'chess',
+                matchId: 'm1',
+            });
+            assert.ok(login.loginUrl?.includes('/game/chess/m1?loginCode='));
+            const loginEmbed = buildChessLoginEmbed(login, 'm1');
+            assert.ok(JSON.stringify(loginEmbed.data).includes('A7K9M2P4Q8'));
+
+            const revoked = await revokeWebSessions('zed');
+            assert.deepStrictEqual(revokeBody, { username: 'zed' });
+            assert.strictEqual(revoked.sessionsRevoked, 2);
+        });
 
         await runTestCase(
             'polling detects finished match, announces once, and skips thereafter',

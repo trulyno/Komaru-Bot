@@ -15,7 +15,7 @@ Feature: Web-App Chess Integration
 
   Scenario: Querying live match status, active matches, stats, and leaderboard
     Given an ongoing or finished match on the web app
-    When a user runs /chess action:status, /chess action:active, /chess_stats, or /chess_leaderboard
+    When a user runs /chess action:status, /chess action:active, /chess action:stats, or /chess action:leaderboard
     Then the bot queries the web-app API and displays the formatted embed
 
   Scenario: Continuous polling announces ended matches
@@ -27,3 +27,23 @@ Feature: Web-App Chess Integration
     Given a moderator invokes /chess_mod
     When they run force_win, force_draw, or abort for a matchId
     Then the bot calls POST /api/v1/games/:matchId/result and announces the outcome
+
+  Scenario: Challenging with a variant and time control
+    Given user "Alice" runs /challenge opponent:"Bob" variant:"atomic" time_control:"3+2"
+    When "Bob" accepts the challenge
+    Then the bot calls POST /api/v1/games/start with variant "atomic" and a 180+2 second clock
+    And the match embed shows the variant, time control and rating pool "chess:atomic:blitz"
+
+  Scenario: Rejecting invalid time controls
+    Given user "Alice" runs /challenge with time_control "untimed" or outside 30s-180min / 0-60s
+    Then the bot replies ephemerally with a validation error and no challenge is created
+
+  Scenario: Logging in to the web app
+    Given a player runs /chess action:login or clicks "Log In & Play" on their match
+    When the bot calls POST /api/v1/bot/auth/code with game "chess" and the optional matchId
+    Then the player receives an ephemeral one-time code and login link
+
+  Scenario: Viewing a rating pool leaderboard
+    Given a user runs /chess action:leaderboard variant:"threecheck" speed:"blitz"
+    When the bot calls GET /api/v1/games/chess/leaderboard?variant=threecheck&speed=blitz
+    Then the bot shows the ranked pool with variant/speed menus and paging buttons

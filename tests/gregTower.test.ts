@@ -72,12 +72,18 @@ function createMockInteraction(overrides: {
 
 async function runSuite(): Promise<void> {
     try {
-        await runTestCase('module registers /login and /gregtower commands', async () => {
-            await gregTowerModule.register({});
+        await runTestCase(
+            'module registers /gregtower (login is an action, not /login)',
+            async () => {
+                await gregTowerModule.register({});
 
-            assert.ok(commandRegistry.get('login'), 'login command should be registered');
-            assert.ok(commandRegistry.get('gregtower'), 'gregtower command should be registered');
-        });
+                assert.strictEqual(commandRegistry.get('login'), undefined);
+                assert.ok(
+                    commandRegistry.get('gregtower'),
+                    'gregtower command should be registered',
+                );
+            },
+        );
 
         await runTestCase('issueLoginCode posts to /bot/auth/code with Bearer token', async () => {
             let capturedUrl = '';
@@ -130,50 +136,56 @@ async function runSuite(): Promise<void> {
             assert.strictEqual(row.components.length, 1);
         });
 
-        await runTestCase('/login handler replies ephemerally with code and link', async () => {
-            setGregTowerApiConfigForTesting({
-                baseUrl: 'https://games.trulyno.dev/api/v1',
-                apiKey: 'secret-bot-key',
-                fetchImpl: createMockFetch(() => ({
-                    status: 201,
-                    body: {
-                        code: 'B8L3N5Q7R2',
-                        username: 'trulyno',
-                        externalId: '123456789012345678',
-                        expiresAt: '2026-11-26T12:40:00.000Z',
-                        loginUrl: 'https://games.trulyno.dev/gregtower?loginCode=B8L3N5Q7R2',
-                    },
-                })),
-            });
+        await runTestCase(
+            '/gregtower action:login replies ephemerally with code and link',
+            async () => {
+                setGregTowerApiConfigForTesting({
+                    baseUrl: 'https://games.trulyno.dev/api/v1',
+                    apiKey: 'secret-bot-key',
+                    fetchImpl: createMockFetch(() => ({
+                        status: 201,
+                        body: {
+                            code: 'B8L3N5Q7R2',
+                            username: 'trulyno',
+                            externalId: '123456789012345678',
+                            expiresAt: '2026-11-26T12:40:00.000Z',
+                            loginUrl: 'https://games.trulyno.dev/gregtower?loginCode=B8L3N5Q7R2',
+                        },
+                    })),
+                });
 
-            const cmd = commandRegistry.get('login');
-            assert.ok(cmd);
+                const cmd = commandRegistry.get('gregtower');
+                assert.ok(cmd);
 
-            const mock = createMockInteraction({});
-            await cmd.handler(mock.interaction);
+                const mock = createMockInteraction({ strings: { action: 'login' } });
+                await cmd.handler(mock.interaction);
 
-            assert.strictEqual(mock.getDeferOptions()?.ephemeral, true);
-            const reply = mock.getEditReply();
-            assert.ok(reply?.embeds?.length === 1);
-            assert.ok(reply?.components?.length === 1);
-        });
+                assert.strictEqual(mock.getDeferOptions()?.ephemeral, true);
+                const reply = mock.getEditReply();
+                assert.ok(reply?.embeds?.length === 1);
+                assert.ok(reply?.components?.length === 1);
+            },
+        );
 
-        await runTestCase('/login returns clear ephemeral error when API key missing', async () => {
-            setGregTowerApiConfigForTesting({
-                baseUrl: 'https://games.trulyno.dev/api/v1',
-                apiKey: '',
-            });
+        await runTestCase(
+            '/gregtower action:login returns clear ephemeral error when API key missing',
+            async () => {
+                setGregTowerApiConfigForTesting({
+                    baseUrl: 'https://games.trulyno.dev/api/v1',
+                    apiKey: '',
+                });
 
-            const cmd = commandRegistry.get('login');
-            assert.ok(cmd);
+                const cmd = commandRegistry.get('gregtower');
+                assert.ok(cmd);
 
-            const mock = createMockInteraction({});
-            await cmd.handler(mock.interaction);
+                const mock = createMockInteraction({ strings: { action: 'login' } });
+                await cmd.handler(mock.interaction);
 
-            const reply = mock.getReply();
-            assert.strictEqual(reply?.ephemeral, true);
-            assert.ok(String(reply?.content).includes('API key is not configured'));
-        });
+                const reply = mock.getReply();
+                assert.strictEqual(reply?.ephemeral, true);
+                assert.ok(String(reply?.content).includes('API key is not configured'));
+            },
+        );
 
         await runTestCase('issueLoginCode throws GregTowerApiError on HTTP 403', async () => {
             setGregTowerApiConfigForTesting({

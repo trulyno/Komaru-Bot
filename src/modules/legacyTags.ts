@@ -45,11 +45,6 @@ const moduleDefinition: BotModule = {
                 description: 'Browse all legacy tags in alphabetical order',
                 usage: '/tags [page:number]',
             },
-            {
-                name: 'legacy_tags',
-                description: 'Browse all legacy tags in alphabetical order',
-                usage: '/legacy_tags [page:number]',
-            },
         ],
         examples: ['/tags', '/tags page:2', '%t startech', '%tags'],
     },
@@ -75,35 +70,6 @@ const moduleDefinition: BotModule = {
         // Slash command: /tags
         commandRegistry.register({
             name: 'tags',
-            description: 'Browse all legacy tags in alphabetical order (paginated)',
-            options: [
-                {
-                    name: 'page',
-                    description: 'Page number to view (default: 1)',
-                    type: 4, // INTEGER
-                    required: false,
-                },
-            ],
-            handler: async (interaction: any) => {
-                const requestedPage = interaction.options?.getInteger?.('page') ?? 1;
-                const pageData = getLegacyTagPage(requestedPage);
-                const embed = buildTagPaginationEmbed(pageData);
-                const row = buildTagPaginationRow(
-                    pageData.currentPage,
-                    pageData.totalPages,
-                    interaction.user.id,
-                );
-
-                await interaction.reply({
-                    embeds: [embed],
-                    components: [row],
-                });
-            },
-        });
-
-        // Slash command alias: /legacy_tags
-        commandRegistry.register({
-            name: 'legacy_tags',
             description: 'Browse all legacy tags in alphabetical order (paginated)',
             options: [
                 {

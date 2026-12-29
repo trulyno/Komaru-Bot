@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Changelog tracking officially began at version 0.4.0.
 
+## [0.6.0] - 2026-12-17
+
+### Added
+
+- Chess variants and time controls: `/challenge` accepts `variant` (Standard, King of the Hill, Three-check, Atomic, Antichess, Fog of War) and `time_control` (`M+S`, minutes, or a bullet/blitz/rapid/classical preset, validated against the server's 30 s-180 min / 0-60 s limits). Challenge, match, status, result, and active-match embeds show the variant, clock, and rating pool.
+- Chess web-app login: `/chess action:login [match_id]` issues an ephemeral one-time login code/link that seats players automatically in their matches for a 90-day session, a **Log In & Play** button on new matches deep-links players into their seat, and `/chess action:logout` revokes all web sessions.
+- Per-pool chess leaderboards and stats: `/chess action:leaderboard` and `/chess action:stats` take `variant` and `speed`; leaderboards add `page`, medals, win rates, and interactive variant/speed menus with previous/next paging; stats list every rated pool.
+
+### Changed
+
+- Live Fog of War matches no longer expose the position, PGN, or last move in `/chess action:status`.
+- A failed slash command sync at startup (for example Discord's 100 global command limit) is now logged instead of crashing the bot.
+- Elo-tier role rewards use the player's best current rating across all variant/speed pools; the #1 top-player role follows the Standard · Rapid leaderboard.
+
+### Removed
+
+- Duplicate slash commands, to stay under Discord's 100 global slash command limit (now 92):
+    - `/chess_stats` and `/chess_leaderboard`: use `/chess action:stats` and `/chess action:leaderboard` (which gains a `page` option).
+    - `/login`: use `/gregtower action:login` (or `/chess action:login`; one login covers the whole site).
+    - `/legacy_tags`: use `/tags`.
+    - `/synccommands`, `/cleancommands`, `/restartbot` and `/stopbot`: use the `!synccommands`, `!cleancommands`, `!restartbot` and `!stopbot` text commands.
+
+### Security
+
+- The `!synccommands`, `!cleancommands`, `!restartbot` and `!stopbot` text commands are now restricted to the bot owner and server Administrators. Previously any member could run them.
+
 ## [0.5.1] - 2026-11-26
 
 ### Added

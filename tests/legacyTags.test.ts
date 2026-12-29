@@ -188,7 +188,7 @@ async function runTests() {
         },
     );
 
-    runTestCase('module registers /tags and /legacy_tags commands', async () => {
+    runTestCase('module registers /tags (and no /legacy_tags duplicate)', async () => {
         const clientListeners: Record<string, Function[]> = {};
         const mockClient = {
             on: (event: string, handler: Function) => {
@@ -204,8 +204,8 @@ async function runTests() {
         assert.strictEqual(tagsCmd.name, 'tags');
         assert.ok(tagsCmd.options?.some((o) => o.name === 'page'));
 
-        const legacyTagsCmd = commandRegistry.get('legacy_tags');
-        assert.ok(legacyTagsCmd, 'Command /legacy_tags should be registered');
+        // /legacy_tags was a duplicate of /tags and has been removed
+        assert.strictEqual(commandRegistry.get('legacy_tags'), undefined);
 
         // Test executing /tags interaction
         let replyPayload: any = null;

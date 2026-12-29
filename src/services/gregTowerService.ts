@@ -256,7 +256,7 @@ export function buildLobbyEmbed(data: CreateLobbyResponse, creatorUsername: stri
         .setFooter({
             text: data.isPrivate
                 ? 'Private lobby. Share the join link only with invited players.'
-                : 'Use /login to link your Discord account for the Tower Hall of Fame.',
+                : 'Use /gregtower action:login to link your Discord account for the Tower Hall of Fame.',
         });
 }
 

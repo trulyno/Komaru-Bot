@@ -10,8 +10,6 @@ Feature: Administrative Management and Command Synchronization
   Scenario: Admin module registers core management commands
     Then the following administrative slash commands should be registered in the command registry:
       | Command Name           |
-      | cleancommands          |
-      | synccommands           |
       | module_enable          |
       | module_disable         |
       | module_channel_disable |
@@ -62,3 +60,8 @@ Feature: Administrative Management and Command Synchronization
     Then 2 PUT requests are sent to Discord REST API
     And the first PUT request sends an empty command array
     And the second PUT request registers all commands globally from the command registry
+
+  Scenario: Lifecycle text commands are restricted to administrators
+    Given a message "!stopbot" from a user without "Administrator" permission who is not the bot owner
+    Then the bot replies that the user does not have permission and keeps running
+    And "!synccommands", "!cleancommands", "!restartbot" and "!stopbot" have no slash command equivalents

@@ -130,13 +130,8 @@ const moduleDefinition: BotModule = {
         summary: 'GregTower Discord login, co-op lobbies, and Hall of Fame leaderboard',
         description:
             'Authenticate with GregTower using one-time ephemeral login codes so your runs qualify for the Tower Hall of Fame, create co-op lobbies, and inspect the leaderboard.',
-        usage: '/login | /gregtower <action:login|lobby|leaderboard> [name] [private] [limit]',
+        usage: '/gregtower <action:login|lobby|leaderboard> [name] [private] [limit]',
         commands: [
-            {
-                name: 'login',
-                description: 'Generate a private one-time login code and link for GregTower',
-                usage: '/login',
-            },
             {
                 name: 'gregtower',
                 description:
@@ -145,19 +140,12 @@ const moduleDefinition: BotModule = {
             },
         ],
         examples: [
-            '/login',
             '/gregtower action:login',
             '/gregtower action:lobby name:ZPM Raid Squad private:false',
             '/gregtower action:leaderboard limit:10',
         ],
     },
     register: async () => {
-        commandRegistry.register({
-            name: 'login',
-            description: 'Generate a private one-time login code for GregTower',
-            handler: handleLoginInteraction,
-        });
-
         commandRegistry.register({
             name: 'gregtower',
             description: 'GregTower login, co-op lobby creation, and leaderboard',

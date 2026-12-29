@@ -7,6 +7,10 @@ export interface CommandOption {
     required?: boolean;
     choices?: Array<{ name: string; value: string | number }>;
     channel_types?: number[];
+    min_value?: number;
+    max_value?: number;
+    min_length?: number;
+    max_length?: number;
     options?: CommandOption[];
 }
 

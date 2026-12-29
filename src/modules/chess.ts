@@ -8,23 +8,31 @@ import {
     buildActiveMatchesEmbed,
     buildChallengeActionRow,
     buildChallengeEmbed,
+    buildChessLoginActionRow,
+    buildChessLoginEmbed,
     buildChessRolesConfigEmbed,
     buildGameActionRow,
     buildGameLinkOnlyActionRow,
     buildGameStartedEmbed,
+    buildLeaderboardComponents,
     buildLeaderboardEmbed,
     buildMatchEndedEmbed,
     buildMatchStatusEmbed,
     buildPlayerStatsEmbed,
     cancelPendingChallenge,
+    CHESS_SPEEDS,
+    CHESS_VARIANTS,
+    ChessApiError,
     ChessColorPreference,
     clearChannelChallenges,
     createPendingChallenge,
     declinePendingChallenge,
     fetchActiveMatches,
-    fetchLeaderboard,
+    fetchLeaderboardPage,
     fetchMatchStatus,
     fetchPlayerStats,
+    formatSpeedName,
+    getBestPoolElo,
     getGuildChessRoleConfig,
     getLatestMatchForUser,
     getLatestMatchInChannel,
@@ -32,11 +40,19 @@ import {
     getPendingChallengeForUser,
     getPlayerCodeForMatch,
     getTrackedMatchById,
+    getTrackedMatchSide,
+    hasPlayedAnyRatedGame,
+    isChessApiConfigured,
+    issueChessLoginCode,
+    LeaderboardQuery,
     listTrackedMatches,
+    parseLeaderboardCustomId,
+    parseTimeControl,
     pollAndAnnounceEndedMatches,
     recordPlayerUserMapping,
     removeEloRole,
     resolveMatchResult,
+    revokeWebSessions,
     setChallengeMessageId,
     setEloRoleStacking,
     setFirstMatchRole,
@@ -96,8 +112,145 @@ function formatCodeMessage(
         gameUrl ? `Game page: ${gameUrl}` : null,
         playUrl ? `Direct play link: ${playUrl}` : null,
         'Do not share this code with others.',
+        'Tip: run `/chess action:login` once to be seated automatically in all your matches.',
     ].filter(Boolean);
     return lines.join('\n');
+}
+
+const VARIANT_CHOICES = CHESS_VARIANTS.map((v) => ({ name: v.name, value: v.slug }));
+const SPEED_CHOICES = CHESS_SPEEDS.map((sp) => ({ name: formatSpeedName(sp), value: sp }));
+
+const VARIANT_OPTION = {
+    name: 'variant',
+    description: 'Rating pool variant (default: Standard)',
+    type: 3, // STRING
+    required: false,
+    choices: VARIANT_CHOICES,
+};
+
+const SPEED_OPTION = {
+    name: 'speed',
+    description: 'Rating pool speed (default: Rapid)',
+    type: 3, // STRING
+    required: false,
+    choices: SPEED_CHOICES,
+};
+
+const LEADERBOARD_MAX_LIMIT = 25;
+
+function errorMessage(error: unknown): string {
+    return error instanceof Error ? error.message : String(error);
+}
+
+function clampLimit(limit: number | null | undefined): number {
+    return Math.min(LEADERBOARD_MAX_LIMIT, Math.max(1, limit || 10));
+}
+
+async function renderLeaderboard(
+    query: LeaderboardQuery,
+): Promise<{ embeds: any[]; components: any[] }> {
+    const page = await fetchLeaderboardPage(query);
+    return {
+        embeds: [buildLeaderboardEmbed(page.entries, page)],
+        components: buildLeaderboardComponents({
+            variant: page.variant,
+            speed: page.speed,
+            limit: page.limit,
+            offset: page.offset,
+            total: page.total,
+            entryCount: page.entries.length,
+        }),
+    };
+}
+
+async function handleLeaderboardCommand(interaction: any): Promise<void> {
+    const limit = clampLimit(interaction.options?.getInteger?.('limit'));
+    const pageNumber = Math.max(1, interaction.options?.getInteger?.('page') || 1);
+    const variant = interaction.options?.getString?.('variant') || undefined;
+    const speed = interaction.options?.getString?.('speed') || undefined;
+
+    await interaction.deferReply();
+    try {
+        const rendered = await renderLeaderboard({
+            variant,
+            speed,
+            limit,
+            offset: (pageNumber - 1) * limit,
+        });
+        await interaction.editReply(rendered);
+    } catch (error) {
+        await interaction.editReply({
+            content: `Failed to fetch leaderboard: ${errorMessage(error)}`,
+        });
+    }
+}
+
+async function handleStatsCommand(interaction: any): Promise<void> {
+    const targetUser = interaction.options?.getUser?.('user') || interaction.user;
+    const usernameArg = interaction.options?.getString?.('username');
+    const targetUsername = usernameArg || targetUser.username;
+    const variant = interaction.options?.getString?.('variant') || undefined;
+    const speed = interaction.options?.getString?.('speed') || undefined;
+
+    await interaction.deferReply();
+    try {
+        const stats = await fetchPlayerStats(targetUsername, { variant, speed });
+        const embed = buildPlayerStatsEmbed(stats);
+        await interaction.editReply({ embeds: [embed] });
+    } catch (error) {
+        const msg =
+            error instanceof ChessApiError && error.status === 404
+                ? 'No chess games found for that player yet.'
+                : errorMessage(error);
+        await interaction.editReply({
+            content: `Failed to fetch stats for \`${targetUsername}\`: ${msg}`,
+        });
+    }
+}
+
+/** Replies ephemerally with a one-time site-wide login code (optionally deep-linked to a match). */
+async function handleLoginRequest(interaction: any, matchId?: string): Promise<void> {
+    if (!isChessApiConfigured()) {
+        await interaction.reply({
+            content: 'Chess login is unavailable: the chess API key is not configured on the bot.',
+            ephemeral: true,
+        });
+        return;
+    }
+
+    await interaction.deferReply({ ephemeral: true });
+    try {
+        // Must match the username sent to POST /games/start so the session can claim seats.
+        const result = await issueChessLoginCode({
+            username: interaction.user.username,
+            externalId: interaction.user.id,
+            matchId,
+        });
+        const embed = buildChessLoginEmbed(result, matchId);
+        await interaction.editReply({
+            embeds: [embed],
+            components: result.loginUrl ? [buildChessLoginActionRow(result.loginUrl, matchId)] : [],
+        });
+    } catch (error) {
+        logger.error(`Chess login code request failed for ${interaction.user.id}: ${error}`);
+        const msg =
+            error instanceof ChessApiError && error.status === 404 && matchId
+                ? `Match \`${matchId}\` was not found.`
+                : errorMessage(error);
+        await interaction.editReply({ content: `Failed to generate a login code: ${msg}` });
+    }
+}
+
+async function handleLogoutRequest(interaction: any): Promise<void> {
+    await interaction.deferReply({ ephemeral: true });
+    try {
+        const res = await revokeWebSessions(interaction.user.username);
+        await interaction.editReply({
+            content: `Logged out of the web app on every device (${res.sessionsRevoked ?? 0} session(s) revoked). This also logs you out of GregTower.`,
+        });
+    } catch (error) {
+        await interaction.editReply({ content: `Failed to log out: ${errorMessage(error)}` });
+    }
 }
 
 async function disableChallengeMessageButtons(
@@ -131,12 +284,12 @@ const moduleDefinition: BotModule = {
         summary: 'Web-app chess integration with /challenge, /accept, live polling, and moderation',
         description:
             'Create chess matches via /challenge and /accept, receive private authentication codes for the web app, share spectate links, query live match status and leaderboards, and automatically announce finished matches.',
-        usage: '/challenge <opponent> | /accept | /chess <action> | /chess_stats | /chess_leaderboard | /chess_mod <action>',
+        usage: '/challenge <opponent> [variant] [time_control] | /accept | /chess <action> | /chess_mod <action>',
         commands: [
             {
                 name: 'challenge',
                 description: 'Challenge a server member to a chess match',
-                usage: '/challenge <opponent:user> [color:random|white|black]',
+                usage: '/challenge <opponent:user> [color:random|white|black] [variant:standard|kingofthehill|threecheck|atomic|antichess|fogofwar] [time_control:10+0|3+2|blitz|...]',
             },
             {
                 name: 'accept',
@@ -146,18 +299,8 @@ const moduleDefinition: BotModule = {
             {
                 name: 'chess',
                 description:
-                    'Get your auth code, check live match status, list active games, or cancel a challenge',
-                usage: '/chess <action:code|status|active|cancel|stats|leaderboard> [match_id] [user] [username] [limit]',
-            },
-            {
-                name: 'chess_stats',
-                description: 'View chess Elo rating and match statistics for a player',
-                usage: '/chess_stats [user:user] [username:string]',
-            },
-            {
-                name: 'chess_leaderboard',
-                description: 'View the chess Elo leaderboard',
-                usage: '/chess_leaderboard [limit:number]',
+                    'Get your auth code, log in/out of the web app (login can deep-link into match_id), check live match status, list active games, or cancel a challenge',
+                usage: '/chess <action:code|login|logout|status|active|cancel|stats|leaderboard> [match_id] [user] [username] [variant] [speed] [limit] [page]',
             },
             {
                 name: 'chess_mod',
@@ -174,11 +317,13 @@ const moduleDefinition: BotModule = {
         ],
         examples: [
             '/challenge opponent:@Friend color:random',
+            '/challenge opponent:@Friend variant:atomic time_control:3+2',
+            '/chess action:login',
             '/accept',
             '/chess action:code',
             '/chess action:status',
-            '/chess_stats',
-            '/chess_leaderboard limit:10',
+            '/chess action:stats variant:atomic speed:blitz',
+            '/chess action:leaderboard variant:threecheck speed:blitz limit:10',
             '/chess_mod action:abort match_id:k9Xp2_mQ8vR1aB4c reason:forfeit',
         ],
     },
@@ -203,6 +348,21 @@ const moduleDefinition: BotModule = {
                         { name: 'White', value: 'white' },
                         { name: 'Black', value: 'black' },
                     ],
+                },
+                {
+                    name: 'variant',
+                    description: 'Rules variant (default: Standard)',
+                    type: 3, // STRING
+                    required: false,
+                    choices: VARIANT_CHOICES,
+                },
+                {
+                    name: 'time_control',
+                    description:
+                        'Clock: minutes+increment (3+2), minutes (15), or bullet/blitz/rapid/classical. Default 10+0',
+                    type: 3, // STRING
+                    required: false,
+                    max_length: 20,
                 },
             ],
             handler: async (interaction: any) => {
@@ -239,6 +399,14 @@ const moduleDefinition: BotModule = {
 
                 const preferredColor =
                     (interaction.options?.getString?.('color') as ChessColorPreference) || 'random';
+                const variant = interaction.options?.getString?.('variant') || undefined;
+                const timeControl = parseTimeControl(
+                    interaction.options?.getString?.('time_control'),
+                );
+                if (!timeControl.ok) {
+                    await interaction.reply({ content: timeControl.error, ephemeral: true });
+                    return;
+                }
 
                 const res = createPendingChallenge(
                     interaction.guild.id,
@@ -257,6 +425,7 @@ const moduleDefinition: BotModule = {
                         displayName: opponentUser.displayName || opponentUser.username,
                     },
                     preferredColor,
+                    { variant, timeControl: timeControl.value },
                 );
 
                 if (!res.success || !res.challenge) {
@@ -372,6 +541,8 @@ const moduleDefinition: BotModule = {
                     required: true,
                     choices: [
                         { name: 'Get My Auth Code', value: 'code' },
+                        { name: 'Log In to Web App', value: 'login' },
+                        { name: 'Log Out Everywhere', value: 'logout' },
                         { name: 'Match Status', value: 'status' },
                         { name: 'Active Matches', value: 'active' },
                         { name: 'Cancel Challenge', value: 'cancel' },
@@ -397,11 +568,22 @@ const moduleDefinition: BotModule = {
                     type: 3, // STRING
                     required: false,
                 },
+                VARIANT_OPTION,
+                SPEED_OPTION,
                 {
                     name: 'limit',
                     description: 'Number of leaderboard entries (1-25)',
                     type: 4, // INTEGER
                     required: false,
+                    min_value: 1,
+                    max_value: LEADERBOARD_MAX_LIMIT,
+                },
+                {
+                    name: 'page',
+                    description: 'Leaderboard page number (default 1)',
+                    type: 4, // INTEGER
+                    required: false,
+                    min_value: 1,
                 },
             ],
             handler: async (interaction: any) => {
@@ -415,6 +597,16 @@ const moduleDefinition: BotModule = {
 
                 const action = interaction.options?.getString?.('action');
                 const matchIdArg = interaction.options?.getString?.('match_id') || undefined;
+
+                if (action === 'login') {
+                    await handleLoginRequest(interaction, matchIdArg);
+                    return;
+                }
+
+                if (action === 'logout') {
+                    await handleLogoutRequest(interaction);
+                    return;
+                }
 
                 if (action === 'code') {
                     const targetMatch = matchIdArg
@@ -543,37 +735,12 @@ const moduleDefinition: BotModule = {
                 }
 
                 if (action === 'stats') {
-                    const targetUser = interaction.options?.getUser?.('user') || interaction.user;
-                    const usernameArg = interaction.options?.getString?.('username');
-                    const targetUsername = usernameArg || targetUser.username;
-
-                    await interaction.deferReply();
-                    try {
-                        const stats = await fetchPlayerStats(targetUsername);
-                        const embed = buildPlayerStatsEmbed(stats);
-                        await interaction.editReply({ embeds: [embed] });
-                    } catch (error) {
-                        const msg = error instanceof Error ? error.message : String(error);
-                        await interaction.editReply({
-                            content: `Failed to fetch stats for \`${targetUsername}\`: ${msg}`,
-                        });
-                    }
+                    await handleStatsCommand(interaction);
                     return;
                 }
 
                 if (action === 'leaderboard') {
-                    const limit = interaction.options?.getInteger?.('limit') || 10;
-                    await interaction.deferReply();
-                    try {
-                        const entries = await fetchLeaderboard(Math.min(25, Math.max(1, limit)));
-                        const embed = buildLeaderboardEmbed(entries);
-                        await interaction.editReply({ embeds: [embed] });
-                    } catch (error) {
-                        const msg = error instanceof Error ? error.message : String(error);
-                        await interaction.editReply({
-                            content: `Failed to fetch leaderboard: ${msg}`,
-                        });
-                    }
+                    await handleLeaderboardCommand(interaction);
                     return;
                 }
 
@@ -584,68 +751,8 @@ const moduleDefinition: BotModule = {
             },
         });
 
-        commandRegistry.register({
-            name: 'chess_stats',
-            description: 'View chess Elo rating and match statistics',
-            options: [
-                {
-                    name: 'user',
-                    description: 'Discord member to look up',
-                    type: 6, // USER
-                    required: false,
-                },
-                {
-                    name: 'username',
-                    description: 'Web-app username to look up directly',
-                    type: 3, // STRING
-                    required: false,
-                },
-            ],
-            handler: async (interaction: any) => {
-                const targetUser = interaction.options?.getUser?.('user') || interaction.user;
-                const usernameArg = interaction.options?.getString?.('username');
-                const targetUsername = usernameArg || targetUser.username;
-
-                await interaction.deferReply();
-                try {
-                    const stats = await fetchPlayerStats(targetUsername);
-                    const embed = buildPlayerStatsEmbed(stats);
-                    await interaction.editReply({ embeds: [embed] });
-                } catch (error) {
-                    const msg = error instanceof Error ? error.message : String(error);
-                    await interaction.editReply({
-                        content: `Failed to fetch stats for \`${targetUsername}\`: ${msg}`,
-                    });
-                }
-            },
-        });
-
-        commandRegistry.register({
-            name: 'chess_leaderboard',
-            description: 'View the chess Elo rating leaderboard',
-            options: [
-                {
-                    name: 'limit',
-                    description: 'Number of players to display (1-25, default 10)',
-                    type: 4, // INTEGER
-                    required: false,
-                },
-            ],
-            handler: async (interaction: any) => {
-                const limit = interaction.options?.getInteger?.('limit') || 10;
-                await interaction.deferReply();
-                try {
-                    const entries = await fetchLeaderboard(Math.min(25, Math.max(1, limit)));
-                    const embed = buildLeaderboardEmbed(entries);
-                    await interaction.editReply({ embeds: [embed] });
-                } catch (error) {
-                    const msg = error instanceof Error ? error.message : String(error);
-                    await interaction.editReply({
-                        content: `Failed to fetch leaderboard: ${msg}`,
-                    });
-                }
-            },
-        });
+        // Login/logout, stats and leaderboard live under /chess (action:...) rather than as
+        // separate top-level commands: Discord caps an application at 100 global slash commands.
 
         commandRegistry.register({
             name: 'chess_mod',
@@ -1058,8 +1165,8 @@ const moduleDefinition: BotModule = {
                                 interaction.guild,
                                 cfg,
                                 targetUser.id,
-                                stats.elo,
-                                (stats.gamesPlayed ?? 0) > 0,
+                                getBestPoolElo(stats),
+                                hasPlayedAnyRatedGame(stats),
                             );
                             syncedUsers += 1;
                         } catch (error) {
@@ -1077,8 +1184,8 @@ const moduleDefinition: BotModule = {
                                     interaction.guild,
                                     cfg,
                                     userId,
-                                    stats.elo,
-                                    (stats.gamesPlayed ?? 0) > 0,
+                                    getBestPoolElo(stats),
+                                    hasPlayedAnyRatedGame(stats),
                                 );
                                 syncedUsers += 1;
                             } catch {
@@ -1104,9 +1211,10 @@ const moduleDefinition: BotModule = {
             },
         });
 
-        // Button interaction handler for challenge Accept/Decline/Cancel and Get My Code
+        // Component handler: challenge Accept/Decline/Cancel, Get My Code, Log In & Play,
+        // and leaderboard paging / pool select menus
         client.on('interactionCreate', async (interaction: any) => {
-            if (!interaction.isButton?.()) {
+            if (!interaction.isButton?.() && !interaction.isStringSelectMenu?.()) {
                 return;
             }
 
@@ -1134,6 +1242,46 @@ const moduleDefinition: BotModule = {
             const userId: string = interaction.user.id;
 
             try {
+                if (
+                    customId.startsWith('chess_lb:') ||
+                    customId.startsWith('chess_lbv:') ||
+                    customId.startsWith('chess_lbs:')
+                ) {
+                    const query = parseLeaderboardCustomId(customId, interaction.values?.[0]);
+                    if (!query) {
+                        return;
+                    }
+                    await interaction.deferUpdate();
+                    try {
+                        await interaction.editReply(await renderLeaderboard(query));
+                    } catch (error) {
+                        await interaction.followUp({
+                            content: `Failed to fetch leaderboard: ${errorMessage(error)}`,
+                            ephemeral: true,
+                        });
+                    }
+                    return;
+                }
+
+                if (!interaction.isButton?.()) {
+                    return;
+                }
+
+                if (customId.startsWith('chess_login_')) {
+                    const matchId = customId.slice('chess_login_'.length);
+                    const { side } = getTrackedMatchSide(matchId, userId);
+                    if (!side) {
+                        await interaction.reply({
+                            content:
+                                'You are not a player in this match. Use the **Spectate** button to watch.',
+                            ephemeral: true,
+                        });
+                        return;
+                    }
+                    await handleLoginRequest(interaction, matchId);
+                    return;
+                }
+
                 if (customId.startsWith('chess_accept_')) {
                     const challengeId = customId.slice('chess_accept_'.length);
                     await interaction.deferUpdate();

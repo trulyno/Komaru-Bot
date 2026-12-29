@@ -3,7 +3,13 @@ import { config } from './config';
 import { logger, logError } from './logger';
 import { moduleLoader } from './moduleLoader';
 import { once } from 'node:events';
-import { cleanAndSyncCommands, restartBot, stopBot, syncCommands } from './commandHandlers';
+import {
+    cleanAndSyncCommands,
+    hasBotAdminAccess,
+    restartBot,
+    stopBot,
+    syncCommands,
+} from './commandHandlers';
 import { commandRegistry } from './commandRegistry';
 import { resolveBotVersion } from './services/changelogService';
 
@@ -83,7 +89,12 @@ async function main(): Promise<void> {
     const guildId = config.env.discordGuildId;
     const clientId = client.user?.id;
     if (clientId) {
-        await syncCommands(token as string, clientId, guildId);
+        try {
+            await syncCommands(token as string, clientId, guildId);
+        } catch (error) {
+            // Keep running with the previously synced commands rather than crash-looping.
+            logError(error, 'Slash command auto-sync failed; continuing with existing commands');
+        }
     } else {
         logger.warn('Client ID not available, skipping auto-sync');
     }
@@ -141,8 +152,9 @@ async function main(): Promise<void> {
         }
     });
 
-    // Text command fallback for admin commands (prefix: !)
+    // Admin text commands (prefix: !). Bot owner or server Administrator only.
     const adminPrefix = '!';
+    const ADMIN_TEXT_COMMANDS = new Set(['synccommands', 'cleancommands', 'restartbot', 'stopbot']);
     client.on('messageCreate', async (message: any) => {
         if (message.author.bot || !message.content.startsWith(adminPrefix)) {
             return;
@@ -150,6 +162,16 @@ async function main(): Promise<void> {
 
         const args = message.content.slice(adminPrefix.length).trim().split(/\s+/);
         const command = args.shift()?.toLowerCase();
+
+        if (!command || !ADMIN_TEXT_COMMANDS.has(command)) {
+            return;
+        }
+
+        if (!hasBotAdminAccess({ userId: message.author.id, member: message.member })) {
+            logger.warn(`Denied !${command} from non-admin user ${message.author.id}`);
+            await message.reply('You do not have permission to use this command.');
+            return;
+        }
 
         if (command === 'synccommands') {
             try {
